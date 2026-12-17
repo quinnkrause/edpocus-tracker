@@ -56,19 +56,6 @@ jobs:
             selftest-*.txt
             window*
 
-      - name: Save the test report and screenshots to the build-reports branch
-        if: always() && github.ref == 'refs/heads/main'
-        shell: bash
-        run: |
-          mkdir -p /tmp/rep && cp -f selftest-*.txt window* /tmp/rep/ 2>/dev/null || true
-          ls -la dist >> /tmp/rep/dist.txt 2>&1 || true
-          git config user.name "edpocus-build"; git config user.email "build@edpocus.invalid"
-          git fetch origin build-reports || true
-          git checkout -B build-reports
-          git rm -rq --cached . >/dev/null 2>&1 || true
-          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-          cp -f /tmp/rep/* . && git add -A && git commit -qm "Build ${GITHUB_RUN_NUMBER} reports" && git push -f origin build-reports
-
       - name: Publish release
         if: github.ref == 'refs/heads/main'
         env:
@@ -77,3 +64,16 @@ jobs:
         run: |
           tag="build-${GITHUB_RUN_NUMBER}"
           gh release create "$tag" dist/EDPOCUS-Tracker.exe selftest-exe.txt --title "EDPOCUS Tracker $tag" --notes "Windows build from ${GITHUB_SHA::7}. Self-test report attached."
+
+      - name: Save the test report and screenshots to the build-reports branch
+        if: always() && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          rep="$RUNNER_TEMP/rep"; rm -rf "$rep"; mkdir -p "$rep"
+          cp -f selftest-*.txt window* "$rep/" 2>/dev/null || true
+          ls -la dist > "$rep/dist.txt" 2>&1 || true
+          cd "$rep"
+          git init -q -b build-reports
+          git config user.name "edpocus-build"; git config user.email "build@edpocus.invalid"
+          git add -A && git commit -qm "Build ${GITHUB_RUN_NUMBER} reports"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" build-reports
