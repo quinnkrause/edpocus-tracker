@@ -27,7 +27,7 @@ class CameraSource:
         self.error = None
         self.running = True
         self.exposure = exposure
-        self.info = None; self.fps = 0.0; self._n = 0; self._t = time.time()
+        self.info = None; self._mode = None; self.fps = 0.0; self._n = 0; self._t = time.time()
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
@@ -58,34 +58,35 @@ class CameraSource:
         return n / max(time.time() - t0, 1e-3), img
 
     def _open(self):
-        """Pick the fastest way the camera delivers a sharp picture: MJPG at the wanted size through DirectShow, then
-        Media Foundation, then 1280 x 720. Uncompressed 1080p on many webcams runs at about 5 fps."""
+        """Pick the fastest way the camera delivers a picture: MJPG at the wanted size through DirectShow, then
+        Media Foundation, then 1280 x 720. Only one handle is open at a time (two handles on one webcam can stall
+        both); the best mode is then opened again."""
         import os
         w, h = self.want
         tries = ([(cv2.CAP_DSHOW, w, h), (cv2.CAP_MSMF, w, h), (cv2.CAP_DSHOW, 1280, 720)] if os.name == "nt"
                  else [(cv2.CAP_ANY, w, h), (cv2.CAP_ANY, 1280, 720)])
+        if self._mode is not None:
+            tries = [self._mode]
         best = None
-        for api, tw, th in tries:
-            cap = self._try(api, tw, th)
+        for mode in tries:
+            cap = self._try(*mode)
             if cap is None:
                 continue
             fps, img = self._measure(cap)
-            if img is None:
-                cap.release(); continue
-            info = (fps, img.shape[1], img.shape[0], api)
-            if fps >= 18:
-                if best:
-                    best[0].release()
-                self.info = info; return cap
-            if best is None or fps > best[1][0]:
-                if best:
-                    best[0].release()
-                best = (cap, info)
-            else:
-                cap.release()
-        if best:
-            self.info = best[1]; return best[0]
-        return cv2.VideoCapture(self.index)
+            if img is not None and fps >= 18:
+                self._mode = mode; self.info = (fps, img.shape[1], img.shape[0], mode[0]); return cap
+            cap.release(); time.sleep(0.3)
+            if img is not None and (best is None or fps > best[0]):
+                best = (fps, mode)
+        if best is None:
+            return None
+        self._mode = best[1]
+        cap = self._try(*best[1])
+        if cap is not None:
+            fps, img = self._measure(cap, 0.5)
+            if img is not None:
+                self.info = (fps, img.shape[1], img.shape[0], best[1][0])
+        return cap
 
     def _apply_exposure(self, cap):
         try:
@@ -102,31 +103,40 @@ class CameraSource:
         self._exp_dirty = True
 
     def _run(self):
-        cap = self._open()
-        if not cap.isOpened():
-            self.error = "Camera %d could not be opened" % self.index
-            return
-        fails = 0
+        tries = 0
         while self.running:
-            if getattr(self, "_exp_dirty", False):
-                self._exp_dirty = False
-                self._apply_exposure(cap)
-            ok, img = cap.read()
-            if not ok or img is None:
-                fails += 1
-                if fails > 50:
-                    self.error = "Camera %d stopped sending frames" % self.index
-                    time.sleep(0.5)
-                time.sleep(0.01)
-                continue
+            cap = self._open()
+            if cap is None or not cap.isOpened():
+                tries += 1
+                self.error = ("Camera %d could not be opened: close other apps that use it (Camera, Zoom, Teams, "
+                              "Discord, an older EDPOCUS Tracker window)" % self.index)
+                self._mode = None
+                time.sleep(2.0); continue
             fails = 0
-            self.error = None
-            self._n += 1
-            if time.time() - self._t > 1.0:
-                self.fps = self._n / (time.time() - self._t); self._n = 0; self._t = time.time()
-            with self.lock:
-                self.frame, self.stamp, self.count = img, time.time(), self.count + 1
-        cap.release()
+            while self.running:
+                if getattr(self, "_exp_dirty", False):
+                    self._exp_dirty = False
+                    self._apply_exposure(cap)
+                ok, img = cap.read()
+                if not ok or img is None:
+                    fails += 1
+                    if fails > 50:
+                        break                      # reopen the camera
+                    time.sleep(0.01); continue
+                fails = 0
+                self.error = None
+                self._n += 1
+                if time.time() - self._t > 1.0:
+                    self.fps = self._n / (time.time() - self._t); self._n = 0; self._t = time.time()
+                with self.lock:
+                    self.frame, self.stamp, self.count = img, time.time(), self.count + 1
+            cap.release()
+            if self.running:
+                self.fps = 0.0
+                self.error = ("Camera %d stopped sending frames, reopening. If this repeats, close other apps that "
+                              "use the camera, or unplug it and plug it back in" % self.index)
+                self._mode = None
+                time.sleep(1.0)
 
     def latest(self):
         with self.lock:
