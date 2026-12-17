@@ -1,0 +1,6 @@
+opencv-contrib-python==5.1.0.95
+numpy>=2.0
+scipy>=1.13
+pillow>=10.1
+websockets==17.4
+screeninfo>=0.8
