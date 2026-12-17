@@ -45,6 +45,7 @@ class Engine:
         self.task = None; self.task_name = None; self.status = ""; self.progress = 0.0
         self._wait_until = 0.0; self._task_frames = []
         self.btn = None; self._btn_until = 0.0
+        self.ref_rms, self.ref_n, self.cube_n = None, 0, 0
         self.calib_views = []; self.proj_poses = []
         self.sweep = []
         self._load_camera()
@@ -100,7 +101,8 @@ class Engine:
         if self.ref_map:
             r = geom.solve_set({i: c for i, c in obs.items() if i in self.ref_map}, self.ref_map, self.S["ref_marker_mm"],
                                self.K, self.dist, self.T_cam_ref)
-            if r and r[1] < 3.0:
+            self.ref_rms, self.ref_n = (r[1], r[2]) if r else (None, 0)
+            if r and r[1] < 8.0 and (r[2] >= 2 or r[1] < 2.0):
                 T_ref = r[0]
         if T_ref is not None:
             self.T_cam_ref, self.ref_seen = T_ref, now
@@ -110,7 +112,8 @@ class Engine:
         cube_obs = {i: c for i, c in obs.items() if i in self.cube_frames}
         prev = self.T_cam_cube if now - self.cube_seen < 0.25 else None
         r = geom.solve_set(cube_obs, self.cube_frames, self.S["cube_marker_mm"], self.K, self.dist, prev)
-        T_cube = r[0] if (r and r[1] < 3.0) else None
+        self.cube_n = len(cube_obs)
+        T_cube = r[0] if (r and r[1] < 4.0) else None
         if T_cube is not None and r[2] == 1 and r[3] > 6.0:
             # One face, two mirror-image fits: follow the branch that continues the last good pose; with no recent
             # pose to follow, wait for a view that shows two faces.
@@ -196,7 +199,7 @@ class Engine:
     # --- camera calibration with the ChArUco board
     def task_camera_calibration(self, target=18):
         self.calib_views = []
-        last = []
+        last = []; prev_pts = {}
         t0 = time.time()
         while len(self.calib_views) < target:
             fr = self.frames_since(t0)
@@ -204,14 +207,24 @@ class Engine:
                 now, gray, *_ = fr[-1]
                 t0 = now + 1e-6
                 cc, ci, mc, mi = self.board_det.detectBoard(gray)
+                still = False
                 if ci is not None and len(ci) >= 12:
+                    cur = {int(i): p for i, p in zip(ci.ravel(), cc.reshape(-1, 2))}
+                    common = [i for i in cur if i in prev_pts]
+                    if len(common) >= 8:
+                        move = np.mean([np.linalg.norm(cur[i] - prev_pts[i]) for i in common])
+                        still = move < 1.0
+                    prev_pts = cur
+                else:
+                    prev_pts = {}
+                if still:
                     obj, img = self.board.matchImagePoints(cc, ci)
                     c = img.reshape(-1, 2)
                     sig = np.array([c[:, 0].mean(), c[:, 1].mean(), c[:, 0].std(), c[:, 1].std()])
                     if all(np.abs(sig - s).max() > 25 for s in last):
                         self.calib_views.append((obj.astype(np.float32), img.astype(np.float32)))
                         last.append(sig)
-            self.status = "Calibration board views %d / %d" % (len(self.calib_views), target)
+            self.status = "Calibration board views %d / %d: hold the board still at each new angle" % (len(self.calib_views), target)
             self.progress = len(self.calib_views) / target
             yield 0.05
         h, w = gray.shape
@@ -220,7 +233,7 @@ class Engine:
                                                  flags=cv2.CALIB_FIX_K3 | cv2.CALIB_ZERO_TANGENT_DIST)
         self.S.update(K=K, dist=dist.ravel()[:5], calib_size=[w, h], calib_rms=float(rms)); self.S.save()
         self._load_camera()
-        self.status = "Camera calibrated: %.2f px" % rms
+        self.status = "Camera calibrated: %.2f px" % rms + ("" if rms < 0.8 else ": high. Calibrate again, holding the board still, then Map markers again")
         self.progress = 1.0
 
     # --- mannequin markers

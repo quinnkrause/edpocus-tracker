@@ -27,18 +27,19 @@ class CameraSource:
         self.error = None
         self.running = True
         self.exposure = exposure
+        self.info = None; self.fps = 0.0; self._n = 0; self._t = time.time()
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
-    def _open(self):
-        import os
-        api = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    def _try(self, api, w, h):
         cap = cv2.VideoCapture(self.index, api)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(self.index)
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.want[0])
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.want[1])
+            return None
+        mj = cv2.VideoWriter_fourcc(*"MJPG")
+        cap.set(cv2.CAP_PROP_FOURCC, mj)            # some drivers want the format before the size,
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        cap.set(cv2.CAP_PROP_FOURCC, mj)            # others after it
         cap.set(cv2.CAP_PROP_FPS, 30)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         try:
@@ -47,6 +48,44 @@ class CameraSource:
             pass
         self._apply_exposure(cap)
         return cap
+
+    def _measure(self, cap, seconds=1.5):
+        t0, n, img = time.time(), 0, None
+        while time.time() - t0 < seconds:
+            ok, f = cap.read()
+            if ok and f is not None:
+                n += 1; img = f
+        return n / max(time.time() - t0, 1e-3), img
+
+    def _open(self):
+        """Pick the fastest way the camera delivers a sharp picture: MJPG at the wanted size through DirectShow, then
+        Media Foundation, then 1280 x 720. Uncompressed 1080p on many webcams runs at about 5 fps."""
+        import os
+        w, h = self.want
+        tries = ([(cv2.CAP_DSHOW, w, h), (cv2.CAP_MSMF, w, h), (cv2.CAP_DSHOW, 1280, 720)] if os.name == "nt"
+                 else [(cv2.CAP_ANY, w, h), (cv2.CAP_ANY, 1280, 720)])
+        best = None
+        for api, tw, th in tries:
+            cap = self._try(api, tw, th)
+            if cap is None:
+                continue
+            fps, img = self._measure(cap)
+            if img is None:
+                cap.release(); continue
+            info = (fps, img.shape[1], img.shape[0], api)
+            if fps >= 18:
+                if best:
+                    best[0].release()
+                self.info = info; return cap
+            if best is None or fps > best[1][0]:
+                if best:
+                    best[0].release()
+                best = (cap, info)
+            else:
+                cap.release()
+        if best:
+            self.info = best[1]; return best[0]
+        return cv2.VideoCapture(self.index)
 
     def _apply_exposure(self, cap):
         try:
@@ -82,6 +121,9 @@ class CameraSource:
                 continue
             fails = 0
             self.error = None
+            self._n += 1
+            if time.time() - self._t > 1.0:
+                self.fps = self._n / (time.time() - self._t); self._n = 0; self._t = time.time()
             with self.lock:
                 self.frame, self.stamp, self.count = img, time.time(), self.count + 1
         cap.release()
@@ -264,6 +306,7 @@ class SimSource:
 
     def __init__(self, scene, animate=None):
         self.scene, self.animate = scene, animate
+        self.info = (30.0, scene.size[0], scene.size[1], 0); self.fps = 30.0
         self.count, self.t0 = 0, time.time()
         self.error = None
 

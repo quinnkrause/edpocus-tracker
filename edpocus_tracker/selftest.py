@@ -50,7 +50,11 @@ def run(report_path=None, fast=False):
         return E.status
 
     # 1. camera calibration -------------------------------------------------------------
+    hold = {"n": 0}
     def board_pose(t):
+        hold["n"] += 1
+        if hold["n"] % 3 != 1:                     # a person holds each angle for a moment
+            return
         a = rng.uniform(-35, 35, 2); yaw = rng.uniform(-30, 30)
         R = cv2.Rodrigues(np.radians([a[0], a[1], 0]))[0] @ cv2.Rodrigues(np.array([0, 0, np.radians(yaw)]))[0]
         c = np.array([rng.uniform(-420, 420), rng.uniform(-220, 220), rng.uniform(800, 1300)])

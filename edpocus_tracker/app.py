@@ -262,8 +262,11 @@ class App:
         now = time.time()
         ref = E.T_cam_ref is not None and now - E.ref_seen < 0.5
         probe = now - E.cube_seen < 0.3
-        self.stats.configure(text="%s   %s   %.0f fps" % ("● mannequin" if ref else "○ mannequin", "● probe" if probe else "○ probe", E.fps),
-                             foreground=OK if (ref and probe) else MUTED)
+        info = getattr(E.src, "info", None)
+        cam = ("%dx%d camera %.0f fps" % (info[1], info[2], getattr(E.src, "fps", 0))) if info else "camera starting"
+        fit = ("mannequin %.1f px, %d tiles" % (E.ref_rms, E.ref_n)) if E.ref_rms is not None else "mannequin: no mapped tiles seen"
+        self.stats.configure(text="%s  |  tracking %.0f fps  |  %s  |  cube faces %d   %s %s" % (
+            cam, E.fps, fit, E.cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
         self.l_cal.configure(text=("Calibrated %.2f px" % S["calib_rms"]) if S.get("calib_rms") is not None else "Not calibrated")
         self.l_map.configure(text=("%d markers" % len(E.ref_map)) if E.ref_map else "Not mapped")
         self.l_piv.configure(text=("Tip %.0f mm, spread %.1f mm" % (np.linalg.norm(E.tip), S["tip_rms"])) if S.get("tip_rms") is not None else "Not found")
