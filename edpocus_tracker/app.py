@@ -101,15 +101,17 @@ class App:
     def _build(self):
         r = self.root
         main = ttk.Frame(r, style="Bg.TFrame"); main.pack(fill="both", expand=True)
-        left = ttk.Frame(main, style="Bg.TFrame"); left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=10)
-        self.view = tk.Label(left, bg="#000000", width=VIEW_W, height=VIEW_H)
-        self.view.pack(fill="both", expand=True)
-        bar = ttk.Frame(left, style="Bg.TFrame"); bar.pack(fill="x", pady=(8, 0))
-        self.status = ttk.Label(bar, text="", style="Status.TLabel"); self.status.pack(side="left")
-        self.stats = ttk.Label(bar, text="", style="Status.TLabel"); self.stats.pack(side="right")
-        self.prog = ttk.Progressbar(left, mode="determinate", maximum=1.0); self.prog.pack(fill="x", pady=(6, 0))
-
+        # side panel first so a long status line or a big camera image can never push it off the window
         side = ttk.Frame(main); side.pack(side="right", fill="y", padx=(0, 10), pady=10)
+        left = ttk.Frame(main, style="Bg.TFrame"); left.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=10)
+        left.pack_propagate(False)
+        self.prog = ttk.Progressbar(left, mode="determinate", maximum=1.0); self.prog.pack(side="bottom", fill="x", pady=(6, 0))
+        bar = ttk.Frame(left, style="Bg.TFrame"); bar.pack(side="bottom", fill="x", pady=(8, 0))
+        self.status = ttk.Label(bar, text="", style="Status.TLabel"); self.status.pack(side="top", anchor="w")
+        self.stats = ttk.Label(bar, text="", style="Status.TLabel"); self.stats.pack(side="top", anchor="w")
+        box = tk.Frame(left, bg="#000000"); box.pack(side="top", fill="both", expand=True)
+        self.view = tk.Label(box, bg="#000000", bd=0)
+        self.view.place(x=0, y=0, relwidth=1, relheight=1)   # placed, so the image never resizes its box
         top = ttk.Frame(side); top.pack(fill="x", padx=10, pady=(10, 4))
         ttk.Button(top, text="Print sheets", command=self.print_sheets).pack(side="left")
         ttk.Button(top, text="Stop", command=self.E.cancel).pack(side="right")
@@ -250,7 +252,7 @@ class App:
         if frame is not None:
             img = E.overlay(frame)
             h, w = img.shape[:2]
-            vw = max(320, self.view.winfo_width()); vh = max(180, self.view.winfo_height())
+            vw = max(320, self.view.master.winfo_width()); vh = max(180, self.view.master.winfo_height())
             s = min(vw / w, vh / h)
             img = cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
