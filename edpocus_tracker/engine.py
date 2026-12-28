@@ -300,9 +300,18 @@ class Engine:
         keep = res < max(3 * np.median(res), 2.0)
         if keep.sum() >= 15:
             tip, piv, rms = geom.pivot([T for T, k in zip(Ts, keep) if k])
+        if rms > 5.0:                                # a bad swing must not overwrite a good tip
+            self.status = "Tip moved while swinging (%.0f mm spread): not saved, try again" % rms; return
         self.S.update(tip=tip, tip_rms=rms); self.S.save(); self._load_camera()
         self.status = "Tip %.0f mm from the cube, %.1f mm spread" % (np.linalg.norm(tip), rms)
         self.progress = 1.0
+
+    def use_printed_probe(self):
+        """The 3D printed probe: 40 mm cube, 32 mm markers, scanning face 130 mm below the cube centre."""
+        self.S.update(tip=np.array([0.0, -130.0, 0.0]), tip_rms=0.0, cube_mm=40.0, cube_marker_mm=32.0,
+                      touches={}, registration=None, reg_rms=None, reg_scale=None)      # touches used the old tip
+        self.S.save(); self._load_camera()
+        self.status = "Printed probe set: 130 mm. Touch the four landmarks again"
 
     # --- registration
     def task_touch(self, name, seconds=1.0):

@@ -140,8 +140,11 @@ class App:
         self.l_map = ttk.Label(f, text="", style="Muted.TLabel"); self.l_map.pack(anchor="w", padx=8, pady=(0, 4))
 
         f = section("3  PROBE")
-        self.b_piv = ttk.Button(f, text="Find tip", command=lambda: self.E.start("pivot", self.E.task_pivot()))
-        self.b_piv.pack(fill="x", padx=8, pady=4)
+        row = ttk.Frame(f); row.pack(fill="x", padx=8, pady=4)
+        self.b_prt = ttk.Button(row, text="Printed probe", command=self.E.use_printed_probe)
+        self.b_prt.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self.b_piv = ttk.Button(row, text="Find tip", command=lambda: self.E.start("pivot", self.E.task_pivot()))
+        self.b_piv.pack(side="left", fill="x", expand=True, padx=(2, 0))
         self.l_piv = ttk.Label(f, text="", style="Muted.TLabel"); self.l_piv.pack(anchor="w", padx=8, pady=(0, 4))
 
         f = section("4  REGISTER")
@@ -271,7 +274,7 @@ class App:
             cam, E.fps, fit, E.cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
         self.l_cal.configure(text=("Calibrated %.2f px" % S["calib_rms"]) if S.get("calib_rms") is not None else "Not calibrated")
         self.l_map.configure(text=("%d markers" % len(E.ref_map)) if E.ref_map else "Not mapped")
-        self.l_piv.configure(text=("Tip %.0f mm, spread %.1f mm" % (np.linalg.norm(E.tip), S["tip_rms"])) if S.get("tip_rms") is not None else "Not found")
+        self.l_piv.configure(text=("Tip %.0f mm" % np.linalg.norm(E.tip) + (", spread %.1f mm" % S["tip_rms"] if S["tip_rms"] else "")) if S.get("tip_rms") is not None else "Not found")
         touches = S.get("touches") or {}
         for n, b in self.b_lm.items():
             b.configure(style="Done.TButton" if n in touches else "TButton")
@@ -281,7 +284,7 @@ class App:
         self.l_tr.configure(text=self.server.error or ("Trainer connected" if n else "Waiting for the trainer (port %d)" % S["port"]),
                             foreground=WARN if self.server.error else (OK if n else MUTED))
         busy = E.task is not None
-        for b in [self.b_cal, self.b_map, self.b_piv, self.b_sweep, self.b_board, self.b_solve, *self.b_lm.values()]:
+        for b in [self.b_cal, self.b_map, self.b_prt, self.b_piv, self.b_sweep, self.b_board, self.b_solve, *self.b_lm.values()]:
             b.state(["disabled"] if busy else ["!disabled"])
 
     def _shoot(self):
