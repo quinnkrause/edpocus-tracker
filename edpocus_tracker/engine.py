@@ -17,6 +17,19 @@ def default_K(w, h, fov_diag):
     return np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
 
 
+def _bin_to_gray(n):
+    return n ^ (n >> 1)
+
+
+def _gray_to_bin(g):
+    n = g
+    g >>= 1
+    while g:
+        n ^= g
+        g >>= 1
+    return n
+
+
 class Body:
     def __init__(self):
         z = np.load(asset("body.npz"))
@@ -54,30 +67,36 @@ class Engine:
     # ------------------------------------------------------------ settings
     def _load_camera(self):
         S = self.S
-        self.K = S.arr("K"); self.dist = S.arr("dist")
-        if self.K is None:
-            self.K = default_K(S["camera_width"], S["camera_height"], S["fov_diag_deg"])
-            self.dist = np.zeros(5)
-        self.ref_map = S.ref_map()
-        self.cube_frames = geom.cube_frames(S["cube_mm"], S["cube_marker_mm"])
-        self.tip = np.array(S["tip"], float)
+        K = S.arr("K"); dist = S.arr("dist")
+        if K is None:
+            K = default_K(S["camera_width"], S["camera_height"], S["fov_diag_deg"])
+            dist = np.zeros(5)
+        ref_map = S.ref_map()
+        cube_frames = geom.cube_frames(S["cube_mm"], S["cube_marker_mm"])
+        tip = np.array(S["tip"], float)
         reg = S.arr("registration")
-        self.T_body_ref = reg
         pT = S.arr("proj_T")
-        self.proj_cal = None if pT is None else (S.arr("proj_K"), S.arr("proj_dist"), pT)
+        proj_cal = None if pT is None else (S.arr("proj_K"), S.arr("proj_dist"), pT)
+        with self.lock:
+            self.K, self.dist = K, dist
+            self.ref_map = ref_map
+            self.cube_frames = cube_frames
+            self.tip = tip
+            self.T_body_ref = reg
+            self.proj_cal = proj_cal
 
     def calibrated(self):
         return self.S.get("K") is not None
 
-    def _scale_K_to(self, w, h):
+    def _scale_K_to(self, w, h, K_cur):
         """Use the calibration at whatever resolution the camera delivers."""
         cs = self.S.get("calib_size")
         if cs and (cs[0] != w or cs[1] != h) and self.S.get("K") is not None:
             K = self.S.arr("K").copy(); sx, sy = w / cs[0], h / cs[1]
             K[0] *= sx; K[1] *= sy; return K
-        if self.S.get("K") is None and (abs(self.K[0, 2] * 2 - w) > 2 or abs(self.K[1, 2] * 2 - h) > 2):
+        if self.S.get("K") is None and (abs(K_cur[0, 2] * 2 - w) > 2 or abs(K_cur[1, 2] * 2 - h) > 2):
             return default_K(w, h, self.S["fov_diag_deg"])
-        return self.K
+        return K_cur
 
     # ------------------------------------------------------------ per frame
     def step(self):
@@ -86,7 +105,14 @@ class Engine:
         if frame is None or count == self.frame_count:
             return False
         h, w = frame.shape[:2]
-        self.K = self._scale_K_to(w, h)
+        with self.lock:
+            K_cur, dist = self.K, self.dist
+            ref_map, cube_frames, tip = self.ref_map, self.cube_frames, self.tip
+            T_body_ref = self.T_body_ref
+            T_cam_ref, ref_seen = self.T_cam_ref, self.ref_seen
+            T_cam_cube, cube_seen = self.T_cam_cube, self.cube_seen
+            btn, btn_until = self.btn, self._btn_until
+        K = self._scale_K_to(w, h, K_cur)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self.det.detectMarkers(gray)
         obs = {}
@@ -98,21 +124,22 @@ class Engine:
         now = time.time()
         # reference (mannequin tiles)
         T_ref = None
-        if self.ref_map:
-            r = geom.solve_set({i: c for i, c in obs.items() if i in self.ref_map}, self.ref_map, self.S["ref_marker_mm"],
-                               self.K, self.dist, self.T_cam_ref)
-            self.ref_rms, self.ref_n = (r[1], r[2]) if r else (None, 0)
+        ref_rms, ref_n = None, 0
+        if ref_map:
+            r = geom.solve_set({i: c for i, c in obs.items() if i in ref_map}, ref_map, self.S["ref_marker_mm"],
+                               K, dist, T_cam_ref)
+            ref_rms, ref_n = (r[1], r[2]) if r else (None, 0)
             if r and r[1] < 8.0 and (r[2] >= 2 or r[1] < 2.0):
                 T_ref = r[0]
         if T_ref is not None:
-            self.T_cam_ref, self.ref_seen = T_ref, now
-        elif self.T_cam_ref is not None and now - self.ref_seen > 5.0:
-            self.T_cam_ref = None               # held 5 s while hidden (camera and mannequin assumed still)
+            T_cam_ref, ref_seen = T_ref, now
+        elif T_cam_ref is not None and now - ref_seen > 5.0:
+            T_cam_ref = None               # held 5 s while hidden (camera and mannequin assumed still)
         # probe cube
-        cube_obs = {i: c for i, c in obs.items() if i in self.cube_frames}
-        prev = self.T_cam_cube if now - self.cube_seen < 0.25 else None
-        r = geom.solve_set(cube_obs, self.cube_frames, self.S["cube_marker_mm"], self.K, self.dist, prev)
-        self.cube_n = len(cube_obs)
+        cube_obs = {i: c for i, c in obs.items() if i in cube_frames}
+        prev = T_cam_cube if now - cube_seen < 0.25 else None
+        r = geom.solve_set(cube_obs, cube_frames, self.S["cube_marker_mm"], K, dist, prev)
+        cube_n = len(cube_obs)
         T_cube = r[0] if (r and r[1] < 4.0) else None
         if T_cube is not None and r[2] == 1 and r[3] > 6.0:
             # One face, two mirror-image fits: follow the branch that continues the last good pose; with no recent
@@ -120,43 +147,50 @@ class Engine:
             if prev is None or geom.rot_angle_deg(prev[:3, :3], T_cube[:3, :3]) > 15:
                 T_cube = None
         if T_cube is not None:
-            self.T_cam_cube, self.cube_seen = T_cube, now
+            T_cam_cube, cube_seen = T_cube, now
         cube_ok = T_cube is not None
         # probe in the reference frame (or the camera frame before the markers are mapped)
         tip_ref = R_rc = None
         if cube_ok:
-            T_base = self.T_cam_ref if self.T_cam_ref is not None else (np.eye(4) if not self.ref_map else None)
+            T_base = T_cam_ref if T_cam_ref is not None else (np.eye(4) if not ref_map else None)
             if T_base is not None:
                 T_rc = geom.T_inv(T_base) @ T_cube
-                tip_ref = geom.apply(T_rc, self.tip[None])[0]
+                tip_ref = geom.apply(T_rc, tip[None])[0]
                 R_rc = T_rc[:3, :3]
         msg = {"t": "lost"}
-        if tip_ref is not None and self.T_body_ref is not None and self.T_cam_ref is not None:
-            Rb, _ = geom.split_scale(self.T_body_ref)
-            O = geom.apply(self.T_body_ref, tip_ref[None])[0]
+        if tip_ref is not None and T_body_ref is not None and T_cam_ref is not None:
+            Rb, _ = geom.split_scale(T_body_ref)
+            O = geom.apply(T_body_ref, tip_ref[None])[0]
             d = Rb @ R_rc @ np.array([0, -1.0, 0])
             l = Rb @ R_rc @ np.array([1.0, 0, 0])
             msg = {"t": "pose", "O": [round(float(v), 2) for v in O], "d": [round(float(v), 5) for v in d],
                    "l": [round(float(v), 5) for v in l]}
-            if self.btn and now < self._btn_until:
-                msg["btn"] = self.btn
+            if btn and now < btn_until:
+                msg["btn"] = btn
+        self._fps_n += 1
+        fps = self.fps
+        if now - self._fps_t > 1.0:
+            fps = self._fps_n / (now - self._fps_t); self._fps_n = 0; self._fps_t = now
         with self.lock:
+            self.K = K
+            self.T_cam_ref, self.ref_seen = T_cam_ref, ref_seen
+            self.T_cam_cube, self.cube_seen = T_cam_cube, cube_seen
+            self.ref_rms, self.ref_n, self.cube_n = ref_rms, ref_n, cube_n
+            self.fps = fps
             self.frame, self.frame_count, self.frame_time = frame, count, stamp
             self.gray = gray
             self.obs, self.tip_ref, self.R_ref_cube, self.msg = obs, tip_ref, R_rc, msg
+            if self.task is not None:
+                self._task_frames.append((now, gray, obs, tip_ref, R_rc, T_cube, T_cam_ref if T_ref is not None else None))
+                if len(self._task_frames) > 400:
+                    self._task_frames = self._task_frames[-400:]
         if self.server:
             self.server.send(msg)
-        self._fps_n += 1
-        if now - self._fps_t > 1.0:
-            self.fps = self._fps_n / (now - self._fps_t); self._fps_n = 0; self._fps_t = now
-        if self.task is not None:
-            self._task_frames.append((now, gray, obs, tip_ref, R_rc, T_cube, self.T_cam_ref if T_ref is not None else None))
-            if len(self._task_frames) > 400:
-                self._task_frames = self._task_frames[-400:]
         return True
 
     def press(self, b):
-        self.btn, self._btn_until = b, time.time() + 0.35
+        with self.lock:
+            self.btn, self._btn_until = b, time.time() + 0.35
 
     def run_thread(self):
         self.running = True
@@ -169,8 +203,10 @@ class Engine:
 
     # ------------------------------------------------------------ tasks (generators driven by tick())
     def start(self, name, gen):
+        with self.lock:
+            self._task_frames = []
         self.task, self.task_name, self.status, self.progress = gen, name, "", 0.0
-        self._task_frames = []; self._wait_until = 0.0
+        self._wait_until = 0.0
 
     def cancel(self):
         self.task = None; self.task_name = None; self.status = "Stopped"; self.progress = 0.0
@@ -194,7 +230,8 @@ class Engine:
             self.proj.show(self.proj.overlay if self.proj.overlay is not None else self.render_projection())
 
     def frames_since(self, t):
-        return [f for f in self._task_frames if f[0] >= t]
+        with self.lock:
+            return [f for f in self._task_frames if f[0] >= t]
 
     # --- camera calibration with the ChArUco board
     def task_camera_calibration(self, target=18):
@@ -231,9 +268,17 @@ class Engine:
         objs = [o for o, _ in self.calib_views]; imgs = [i for _, i in self.calib_views]
         rms, K, dist, _, _ = cv2.calibrateCamera(objs, imgs, (w, h), None, None,
                                                  flags=cv2.CALIB_FIX_K3 | cv2.CALIB_ZERO_TANGENT_DIST)
-        self.S.update(K=K, dist=dist.ravel()[:5], calib_size=[w, h], calib_rms=float(rms)); self.S.save()
+        if not np.isfinite(rms) or rms >= 0.8:
+            self.status = "Camera calibration rejected (%.2f px >= 0.80 px): hold the board still and try again" % rms
+            self.progress = 0.0
+            return
+        self.S.update(K=K, dist=dist.ravel()[:5], calib_size=[w, h], calib_rms=float(rms),
+                      map_stale=bool(self.S.get("ref_map")),
+                      reg_stale=self.S.get("registration") is not None,
+                      proj_stale=self.S.get("proj_T") is not None)
+        self.S.save()
         self._load_camera()
-        self.status = "Camera calibrated: %.2f px" % rms + ("" if rms < 0.8 else ": high. Calibrate again, holding the board still, then Map markers again")
+        self.status = "Camera calibrated: %.2f px" % rms
         self.progress = 1.0
 
     # --- mannequin markers
@@ -267,9 +312,11 @@ class Engine:
                 if len(alts[i]) == 2 and alts[i][1][0] <= 1.8 * alts[i][0][0] + 0.05:
                     poses[i] = max(alts[i], key=lambda x: x[1][:3, 2] @ nm)[1]
         ref_map = {i: poses[i] for i in ids}        # reference frame = the camera frame at mapping time
-        self.S["ref_map"] = {str(i): T for i, T in ref_map.items()}
-        self.S["registration"] = None; self.S["touches"] = {}
-        self.S.save(); self._load_camera(); self.T_cam_ref = None
+        self.S.update(ref_map={str(i): T for i, T in ref_map.items()}, map_stale=False,
+                      registration=None, reg_rms=None, reg_scale=None, reg_stale=False, touches={})
+        self.S.save(); self._load_camera()
+        with self.lock:
+            self.T_cam_ref = None
         self.status = "Mapped %d markers (%s)" % (len(ids), ", ".join(map(str, ids)))
         self.progress = 1.0
 
@@ -302,14 +349,15 @@ class Engine:
             tip, piv, rms = geom.pivot([T for T, k in zip(Ts, keep) if k])
         if rms > 5.0:                                # a bad swing must not overwrite a good tip
             self.status = "Tip moved while swinging (%.0f mm spread): not saved, try again" % rms; return
-        self.S.update(tip=tip, tip_rms=rms); self.S.save(); self._load_camera()
-        self.status = "Tip %.0f mm from the cube, %.1f mm spread" % (np.linalg.norm(tip), rms)
+        self.S.update(tip=tip, tip_rms=rms, touches={}, registration=None, reg_rms=None, reg_scale=None, reg_stale=False)
+        self.S.save(); self._load_camera()
+        self.status = "Tip %.0f mm from the cube, %.1f mm spread. Touch the four landmarks again" % (np.linalg.norm(tip), rms)
         self.progress = 1.0
 
     def use_printed_probe(self):
         """The 3D printed probe: 40 mm cube, 32 mm markers, scanning face 130 mm below the cube centre."""
         self.S.update(tip=np.array([0.0, -130.0, 0.0]), tip_rms=0.0, cube_mm=40.0, cube_marker_mm=32.0,
-                      touches={}, registration=None, reg_rms=None, reg_scale=None)      # touches used the old tip
+                      touches={}, registration=None, reg_rms=None, reg_scale=None, reg_stale=False)      # touches used the old tip
         self.S.save(); self._load_camera()
         self.status = "Printed probe set: 130 mm. Touch the four landmarks again"
 
@@ -345,9 +393,14 @@ class Engine:
         if len(names) == 3:
             T, s, rms = geom.umeyama(src, dst, scale=False)
         per = np.linalg.norm(geom.apply(T, src) - dst, axis=1)
-        self.S.update(registration=T, reg_rms=rms, reg_scale=s); self.S.save(); self._load_camera()
+        if not np.isfinite(rms) or not np.isfinite(s) or not (0.5 <= s <= 2.0) or rms > 30.0:
+            self.status = "Registration rejected (%.1f mm, scale %.2f): check landmarks and try again" % (rms, s)
+            self.S.save()
+            return None
+        self.S.update(registration=T, reg_rms=rms, reg_scale=s, reg_stale=False); self.S.save(); self._load_camera()
+        warn = " — WARNING: check setup (>8 mm or scale outside 0.85..1.15)" if (rms > 8.0 or not (0.85 <= s <= 1.15)) else ""
         self.status = "Registered: %.1f mm (scale %.2f). " % (rms, s) + ", ".join(
-            "%s %.0f" % (dict(LANDMARKS)[n], e) for n, e in zip(names, per))
+            "%s %.0f" % (dict(LANDMARKS)[n], e) for n, e in zip(names, per)) + warn
         return rms
 
     def task_sweep(self, seconds=20.0):
@@ -369,8 +422,13 @@ class Engine:
         dst = np.array([self.body.lm[n] for n in names]) if names else None
         T, rms = geom.refine_surface(self.T_body_ref, np.array(pts), self.body.skin_pts, self.body.skin_nrm, src, dst)
         _, s = geom.split_scale(T)
-        self.S.update(registration=T, reg_rms=rms, reg_scale=s); self.S.save(); self._load_camera()
-        self.status = "Surface fit: %.1f mm over %d points (scale %.2f)" % (rms, len(pts), s)
+        if not np.isfinite(rms) or not np.isfinite(s) or not (0.5 <= s <= 2.0) or rms > 25.0:
+            self.status = "Surface fit rejected (%.1f mm, scale %.2f): kept previous registration" % (rms, s)
+            self.progress = 0.0
+            return
+        self.S.update(registration=T, reg_rms=rms, reg_scale=s, reg_stale=False); self.S.save(); self._load_camera()
+        warn = " — WARNING: check setup (>8 mm or scale outside 0.85..1.15)" if (rms > 8.0 or not (0.85 <= s <= 1.15)) else ""
+        self.status = "Surface fit: %.1f mm over %d points (scale %.2f)%s" % (rms, len(pts), s, warn)
         self.progress = 1.0
 
     # --- projector calibration (board under the projector; several tilts)
@@ -414,7 +472,7 @@ class Engine:
         yield from self._grab(); allimg = self._grabbed
         bits = []
         for b in range(nb):
-            m = np.array([((k + 1) >> b) & 1 for k in range(len(dots))], bool)
+            m = np.array([(_bin_to_gray(k + 1) >> b) & 1 for k in range(len(dots))], bool)
             self.proj.overlay = self._pattern(size, dots, m)
             yield from self._grab(); bits.append(self._grabbed)
             self.progress = (b + 1) / nb
@@ -427,7 +485,9 @@ class Engine:
         diff = np.clip(allimg - black, 0, 255)
         thr = max(25.0, 0.4 * np.percentile(diff, 99.9))
         n, lab, stats, cents = cv2.connectedComponentsWithStats((diff > thr).astype(np.uint8))
-        Xs, uvs = [], []
+        # Group decoded blobs by dot index; a dot straddling a black/white ChArUco edge can split into
+        # nearby fragments (merge them by intensity-weighted centroid), whereas distant collisions are decode errors.
+        by_idx = {}
         n_plane = T_cb[:3, 2]; p0 = T_cb[:3, 3]
         for k in range(1, n):
             a = stats[k, cv2.CC_STAT_AREA]
@@ -438,14 +498,35 @@ class Engine:
                 continue
             m = lab == k
             ys, xs = np.nonzero(m); wgt = diff[ys, xs]
-            cx, cy = (xs * wgt).sum() / wgt.sum(), (ys * wgt).sum() / wgt.sum()
-            code = 0
+            base_val = float(wgt.mean())
+            if base_val < 1e-3:
+                continue
+            wsum = float(wgt.sum())
+            cx, cy = float((xs * wgt).sum() / wsum), float((ys * wgt).sum() / wsum)
+            gray_code = 0
+            ambiguous = False
             for b, im in enumerate(bits):
-                on = np.clip(im - black, 0, 255)[ys, xs].mean() > 0.5 * diff[ys, xs].mean()
-                code |= int(on) << b
-            idx = code - 1
+                ratio = float(np.clip(im - black, 0, 255)[ys, xs].mean()) / base_val
+                if 0.35 < ratio < 0.65:
+                    ambiguous = True
+                    break
+                gray_code |= int(ratio >= 0.65) << b
+            if ambiguous:
+                continue
+            idx = _gray_to_bin(gray_code) - 1
             if idx < 0 or idx >= len(dots):
                 continue
+            by_idx.setdefault(idx, []).append((cx, cy, wsum))
+        Xs, uvs = [], []
+        for idx, blobs in by_idx.items():
+            # Reject if blobs sharing the same ID are far apart (true bit-decode collision)
+            if len(blobs) > 1:
+                pts2 = np.array([[b[0], b[1]] for b in blobs])
+                if np.max(np.linalg.norm(pts2 - pts2[0], axis=1)) > 25.0:
+                    continue
+            tot_w = sum(b[2] for b in blobs)
+            cx = sum(b[0] * b[2] for b in blobs) / tot_w
+            cy = sum(b[1] * b[2] for b in blobs) / tot_w
             ray = cv2.undistortPoints(np.array([[[cx, cy]]], np.float64), self.K, self.dist).reshape(2)
             ray = np.array([ray[0], ray[1], 1.0])
             s = (n_plane @ p0) / (n_plane @ ray)
@@ -464,9 +545,13 @@ class Engine:
         if tilt < 10:
             self.status = "Board poses too similar: tilt the board 15° or more between captures"; return None
         X = np.vstack([p[0] for p in self.proj_poses]); uv = np.vstack([p[1] for p in self.proj_poses])
-        K, dist, T, rms = geom.fit_projector(X, uv, self.proj.size(), free_centre=len(self.proj_poses) >= 6,
+        pw, ph = self.proj.size()
+        K, dist, T, rms = geom.fit_projector(X, uv, (pw, ph), free_centre=len(self.proj_poses) >= 6,
                                              free_k1=len(self.proj_poses) >= 6)
-        self.S.update(proj_K=K, proj_dist=dist, proj_T=T, proj_size=list(self.proj.size()), proj_rms=rms); self.S.save()
+        if not np.isfinite(rms) or rms > 12.0 or not (0.2 * pw < K[0, 0] < 10.0 * pw):
+            self.status = "Projector calibration rejected (%.1f px): hold the board still and recapture" % rms
+            return None
+        self.S.update(proj_K=K, proj_dist=dist, proj_T=T, proj_size=[pw, ph], proj_rms=rms, proj_stale=False); self.S.save()
         self._load_camera()
         self.status = "Projector calibrated: %.1f px over %d dots" % (rms, len(X))
         return rms
@@ -482,17 +567,20 @@ class Engine:
             for y in range(0, h, 80):
                 cv2.line(img, (0, y), (w, y), (90, 90, 90), 1)
             cv2.rectangle(img, (2, 2), (w - 3, h - 3), (255, 255, 255), 3)
-        if self.proj_cal is None or self.T_cam_ref is None:
+        with self.lock:
+            proj_cal, T_cam_ref, T_body_ref = self.proj_cal, self.T_cam_ref, self.T_body_ref
+            tip_ref, R_ref_cube = self.tip_ref, self.R_ref_cube
+        if proj_cal is None or T_cam_ref is None:
             return img
-        Kp, dp, T_pc = self.proj_cal
-        T_p_ref = T_pc @ self.T_cam_ref
+        Kp, dp, T_pc = proj_cal
+        T_p_ref = T_pc @ T_cam_ref
         rv = cv2.Rodrigues(T_p_ref[:3, :3])[0]; tv = T_p_ref[:3, 3]
 
         def proj_ref(P):
             pr, _ = cv2.projectPoints(np.asarray(P, float).reshape(-1, 3), rv, tv, Kp, dp)
             return pr.reshape(-1, 2)
-        if self.T_body_ref is not None:
-            T_ref_body = np.linalg.inv(self.T_body_ref)
+        if T_body_ref is not None:
+            T_ref_body = np.linalg.inv(T_body_ref)
             if show.get("organs") or show.get("lungs"):
                 pts = geom.apply(T_ref_body, self.body.organ_pts)
                 uv = proj_ref(pts)
@@ -521,9 +609,9 @@ class Engine:
                     p = proj_ref(geom.apply(T_ref_body, self.body.lm[n][None]))[0]
                     cv2.circle(img, tuple(np.round(p).astype(int)), 14, (255, 255, 255), 2, cv2.LINE_AA)
                     cv2.circle(img, tuple(np.round(p).astype(int)), 3, (255, 255, 255), -1, cv2.LINE_AA)
-        if show.get("probe") and self.tip_ref is not None and self.R_ref_cube is not None:
-            l = self.R_ref_cube @ np.array([1.0, 0, 0])
-            P = np.array([self.tip_ref, self.tip_ref + 25 * l, self.tip_ref - 25 * l])
+        if show.get("probe") and tip_ref is not None and R_ref_cube is not None:
+            l = R_ref_cube @ np.array([1.0, 0, 0])
+            P = np.array([tip_ref, tip_ref + 25 * l, tip_ref - 25 * l])
             q = np.round(proj_ref(P)).astype(int)
             cv2.line(img, tuple(q[1]), tuple(q[2]), (80, 255, 80), 4, cv2.LINE_AA)
             cv2.circle(img, tuple(q[1]), 7, (80, 255, 80), -1, cv2.LINE_AA)
@@ -534,17 +622,19 @@ class Engine:
         out = frame.copy()
         with self.lock:
             obs, T_ref, T_cube = dict(self.obs), self.T_cam_ref, self.T_cam_cube
+            K, dist, ref_map, tip = self.K, self.dist, self.ref_map, self.tip
+            cube_seen, ref_seen = self.cube_seen, self.ref_seen
         for i, c in obs.items():
-            col = (0, 170, 255) if i in CUBE_IDS else ((200, 200, 60) if (self.ref_map and i in self.ref_map) else (160, 160, 160))
+            col = (0, 170, 255) if i in CUBE_IDS else ((200, 200, 60) if (ref_map and i in ref_map) else (160, 160, 160))
             cv2.polylines(out, [c.astype(np.int32)], True, col, 3, cv2.LINE_AA)
-        if T_cube is not None and time.time() - self.cube_seen < 0.3:
-            tip = geom.apply(T_cube, self.tip[None])
-            p, _ = cv2.projectPoints(tip, np.zeros(3), np.zeros(3), self.K, self.dist)
+        if T_cube is not None and time.time() - cube_seen < 0.3:
+            tip_pt = geom.apply(T_cube, tip[None])
+            p, _ = cv2.projectPoints(tip_pt, np.zeros(3), np.zeros(3), K, dist)
             p = tuple(np.round(p.reshape(2)).astype(int))
             cv2.drawMarker(out, p, (0, 255, 0), cv2.MARKER_CROSS, 40, 3)
-        if T_ref is not None and self.ref_map and time.time() - self.ref_seen < 0.5:
-            for i, F in self.ref_map.items():          # the mapped tiles, as the reference pose places them
+        if T_ref is not None and ref_map and time.time() - ref_seen < 0.5:
+            for i, F in ref_map.items():          # the mapped tiles, as the reference pose places them
                 c = geom.corners_in(T_ref @ F, self.S["ref_marker_mm"])
-                p, _ = cv2.projectPoints(c, np.zeros(3), np.zeros(3), self.K, self.dist)
+                p, _ = cv2.projectPoints(c, np.zeros(3), np.zeros(3), K, dist)
                 cv2.polylines(out, [np.round(p.reshape(-1, 2)).astype(np.int32)], True, (90, 230, 120), 1, cv2.LINE_AA)
         return out

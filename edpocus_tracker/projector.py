@@ -13,6 +13,22 @@ def list_displays():
         return [(0, 0, 1920, 1080, True, "")]
 
 
+def display_contains(display, x, y):
+    dx, dy, dw, dh = display[:4]
+    return dx <= x < dx + dw and dy <= y < dy + dh
+
+
+def find_projector_display(displays, app_center=None):
+    """Return the index of a display that is neither primary nor holding the app window, or None."""
+    for k, d in enumerate(displays):
+        if d[4]:
+            continue
+        if app_center is not None and display_contains(d, app_center[0], app_center[1]):
+            continue
+        return k
+    return None
+
+
 class Projector:
     def __init__(self):
         self._open = False; self.geom = None; self.overlay = None; self.last = None
@@ -44,11 +60,13 @@ class Projector:
             return
         self.last = img
         cv2.imshow(WIN, img)
-        cv2.waitKey(1)
+        if (cv2.waitKey(1) & 0xFF) == 27:
+            self.close()
 
     def pump(self):
         if self._open:
-            cv2.waitKey(1)
+            if (cv2.waitKey(1) & 0xFF) == 27:
+                self.close()
 
     def close(self):
         if self._open:
