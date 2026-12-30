@@ -238,7 +238,7 @@ def refine_surface(T0, pts, skin_pts, skin_nrm, lm_src=None, lm_dst=None, lm_wei
         trim = max(8.0, trim * 0.8)
     T = mk(x)
     d, _ = tree.query(apply(T, pts))
-    return T, float(np.sqrt(np.mean(np.minimum(d, 15) ** 2)))
+    return T, float(np.sqrt(np.mean(d ** 2)))
 
 
 def dlt_projector(X, uv):

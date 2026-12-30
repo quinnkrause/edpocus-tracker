@@ -13,7 +13,7 @@ import numpy as np
 from . import geom, sheets
 from .config import Settings, data_dir
 from .engine import Engine, LANDMARKS
-from .projector import Projector, SimProjector, list_displays
+from .projector import Projector, SimProjector, display_contains, find_projector_display, list_displays
 from .server import Server
 from .sources import CameraSource, SimScene, SimSource, demo_animation
 
@@ -47,6 +47,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         for k, b in (("<space>", "freeze"), ("<Right>", "next"), ("<Left>", "prev")):
             self.root.bind(k, lambda e, b=b: self.E.press(b))
+        self.root.bind("<Escape>", self._escape_projector)
         self.t_start = time.time()
         if sim:
             self.proj.open(None); self.b_open.configure(text="Close")
@@ -161,12 +162,11 @@ class App:
         f = section("5  PROJECTOR")
         row = ttk.Frame(f); row.pack(fill="x", padx=8, pady=4)
         self.displays = list_displays()
-        names = ["%d: %dx%d%s" % (k, d[2], d[3], " (main)" if d[4] else "") for k, d in enumerate(self.displays)]
-        default = self.S.get("projector_display")
-        if default is None or default >= len(self.displays):
-            default = next((k for k, d in enumerate(self.displays) if not d[4]), len(self.displays) - 1)
-        self.disp_var = tk.StringVar(value=names[default] if names else "")
-        ttk.Combobox(row, textvariable=self.disp_var, values=names, width=16, state="readonly").pack(side="left")
+        self.disp_var = tk.StringVar(value="")
+        self.disp_cb = ttk.Combobox(row, textvariable=self.disp_var, values=[], width=16, state="readonly",
+                                    postcommand=self._refresh_displays)
+        self.disp_cb.pack(side="left")
+        self._refresh_displays(pick_default=True)
         self.b_open = ttk.Button(row, text="Open", command=self.toggle_projector); self.b_open.pack(side="right")
         row = ttk.Frame(f); row.pack(fill="x", padx=8, pady=2)
         self.b_board = ttk.Button(row, text="Capture board", command=lambda: self.E.start("proj", self.E.task_projector_pose()))
@@ -196,14 +196,43 @@ class App:
         except Exception:
             pass
 
+    def _app_center(self):
+        try:
+            return (self.root.winfo_rootx() + self.root.winfo_width() // 2,
+                    self.root.winfo_rooty() + self.root.winfo_height() // 2)
+        except Exception:
+            return None
+
+    def _refresh_displays(self, pick_default=False):
+        self.displays = list_displays()
+        names = ["%d: %dx%d%s" % (k, d[2], d[3], " (main)" if d[4] else "") for k, d in enumerate(self.displays)]
+        self.disp_cb.configure(values=names)
+        if not names:
+            self.disp_var.set("")
+            return
+        if pick_default or self.disp_var.get() not in names:
+            saved = self.S.get("projector_display")
+            center = self._app_center()
+            if saved is not None and 0 <= saved < len(self.displays) and not self.displays[saved][4]:
+                idx = saved
+            else:
+                idx = find_projector_display(self.displays, center)
+            self.disp_var.set(names[idx] if idx is not None else "")
+
+    def _escape_projector(self, _=None):
+        if self.proj.is_open():
+            self.proj.close()
+            self.b_open.configure(text="Open")
+            self.E.status = "Projector closed"
+
     def switch_camera(self, _=None):
         if self.sim:
             return
         i = int(self.cam_var.get())
         self.S["camera_index"] = i; self.S.save()
         old = self.E.src
+        old.close()       # release old handle completely before opening the new one
         self.E.src = CameraSource(i, self.S["camera_width"], self.S["camera_height"], self.S["exposure"])
-        old.close()
 
     def set_exposure(self):
         v = None if self.auto_exp.get() else round(float(self.exp.get()), 1)
@@ -218,10 +247,21 @@ class App:
     def toggle_projector(self):
         if self.proj.is_open():
             self.proj.close(); self.b_open.configure(text="Open"); return
+        if self.sim:
+            self.proj.open(None); self.b_open.configure(text="Close"); return
+        self._refresh_displays()
+        center = self._app_center()
         name = self.disp_var.get()
-        k = int(name.split(":")[0]) if name else 0
+        k = int(name.split(":")[0]) if name else find_projector_display(self.displays, center)
+        if k is None or k >= len(self.displays):
+            self.E.status = "No separate projector display found. Press Win+P -> Extend, then try again."
+            return
+        disp = self.displays[k]
+        if disp[4] or (center is not None and display_contains(disp, center[0], center[1])):
+            self.E.status = "Refusing to open projector over your main/app monitor. Press Win+P -> Extend and pick the projector."
+            return
         self.S["projector_display"] = k; self.S.save()
-        self.proj.open(self.displays[k] if self.displays else (0, 0, 1920, 1080))
+        self.proj.open(disp)
         self.b_open.configure(text="Close")
         ps = self.S.get("proj_size")
         if ps and tuple(ps) != tuple(self.proj.size()):
@@ -265,27 +305,58 @@ class App:
         self.status.configure(text=err or E.status, foreground=WARN if err else INK)
         self.prog["value"] = E.progress if E.task is not None else (1.0 if E.progress >= 1 else 0)
         now = time.time()
-        ref = E.T_cam_ref is not None and now - E.ref_seen < 0.5
-        probe = now - E.cube_seen < 0.3
+        with E.lock:
+            ref = E.T_cam_ref is not None and now - E.ref_seen < 0.5
+            probe = now - E.cube_seen < 0.3
+            ref_rms, ref_n, cube_n, efps = E.ref_rms, E.ref_n, E.cube_n, E.fps
+            ref_map, tip = E.ref_map, E.tip
         info = getattr(E.src, "info", None)
         cam = ("%dx%d camera %.0f fps" % (info[1], info[2], getattr(E.src, "fps", 0))) if info else "camera starting"
-        fit = ("mannequin %.1f px, %d tiles" % (E.ref_rms, E.ref_n)) if E.ref_rms is not None else "mannequin: no mapped tiles seen"
+        fit = ("mannequin %.1f px, %d tiles" % (ref_rms, ref_n)) if ref_rms is not None else "mannequin: no mapped tiles seen"
         self.stats.configure(text="%s  |  tracking %.0f fps  |  %s  |  cube faces %d   %s %s" % (
-            cam, E.fps, fit, E.cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
-        self.l_cal.configure(text=("Calibrated %.2f px" % S["calib_rms"]) if S.get("calib_rms") is not None else "Not calibrated")
-        self.l_map.configure(text=("%d markers" % len(E.ref_map)) if E.ref_map else "Not mapped")
-        self.l_piv.configure(text=("Tip %.0f mm" % np.linalg.norm(E.tip) + (", spread %.1f mm" % S["tip_rms"] if S["tip_rms"] else "")) if S.get("tip_rms") is not None else "Not found")
+            cam, efps, fit, cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
+        self.l_cal.configure(text=("Calibrated %.2f px" % S["calib_rms"]) if S.get("calib_rms") is not None else "Not calibrated",
+                             foreground=OK if S.get("calib_rms") is not None else MUTED)
+        map_stale = bool(S.get("map_stale"))
+        self.l_map.configure(text=("%d markers%s" % (len(ref_map), " (out of date)" if map_stale else "")) if ref_map else "Not mapped",
+                             foreground=WARN if map_stale else (OK if ref_map else MUTED))
+        self.l_piv.configure(text=("Tip %.0f mm" % np.linalg.norm(tip) + (", spread %.1f mm" % S["tip_rms"] if S["tip_rms"] else "")) if S.get("tip_rms") is not None else "Not found",
+                             foreground=OK if S.get("tip_rms") is not None else MUTED)
         touches = S.get("touches") or {}
         for n, b in self.b_lm.items():
             b.configure(style="Done.TButton" if n in touches else "TButton")
-        self.l_reg.configure(text=("%.1f mm, scale %.2f" % (S["reg_rms"], S["reg_scale"])) if S.get("registration") is not None and S.get("reg_rms") is not None else "Not registered")
-        self.l_proj.configure(text=("Calibrated %.1f px" % S["proj_rms"]) if S.get("proj_rms") is not None else ("Boards %d" % len(E.proj_poses) if E.proj_poses else "Not calibrated"))
+        reg_ok = S.get("registration") is not None and S.get("reg_rms") is not None
+        reg_warn = reg_ok and (S["reg_rms"] > 8.0 or not (0.85 <= (S.get("reg_scale") or 1.0) <= 1.15))
+        reg_stale = bool(S.get("reg_stale"))
+        if reg_ok:
+            suffix = " (out of date)" if reg_stale else (" — check setup" if reg_warn else "")
+            self.l_reg.configure(text="%.1f mm, scale %.2f%s" % (S["reg_rms"], S["reg_scale"], suffix),
+                                 foreground=WARN if (reg_stale or reg_warn) else OK)
+        else:
+            self.l_reg.configure(text="Not registered", foreground=MUTED)
+        proj_stale = bool(S.get("proj_stale"))
+        if S.get("proj_rms") is not None:
+            self.l_proj.configure(text="Calibrated %.1f px%s" % (S["proj_rms"], " (out of date)" if proj_stale else ""),
+                                  foreground=WARN if proj_stale else OK)
+        else:
+            self.l_proj.configure(text=("Boards %d" % len(E.proj_poses)) if E.proj_poses else "Not calibrated", foreground=MUTED)
+        self.b_open.configure(text="Close" if self.proj.is_open() else "Open")
         n = self.server.n_clients()
         self.l_tr.configure(text=self.server.error or ("Trainer connected" if n else "Waiting for the trainer (port %d)" % S["port"]),
                             foreground=WARN if self.server.error else (OK if n else MUTED))
         busy = E.task is not None
-        for b in [self.b_cal, self.b_map, self.b_prt, self.b_piv, self.b_sweep, self.b_board, self.b_solve, *self.b_lm.values()]:
-            b.state(["disabled"] if busy else ["!disabled"])
+        has_map = bool(ref_map)
+        has_reg = S.get("registration") is not None
+        proj_open = self.proj.is_open()
+        def _set(btn, enabled):
+            btn.state(["!disabled"] if (enabled and not busy) else ["disabled"])
+        for b in (self.b_cal, self.b_map, self.b_prt, self.b_piv):
+            _set(b, True)
+        for b in self.b_lm.values():
+            _set(b, has_map)
+        _set(self.b_sweep, has_map and has_reg)
+        _set(self.b_board, proj_open)
+        _set(self.b_solve, proj_open and len(E.proj_poses) >= 4)
 
     def _shoot(self):
         self.root.update()

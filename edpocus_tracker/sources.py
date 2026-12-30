@@ -27,6 +27,7 @@ class CameraSource:
         self.error = None
         self.running = True
         self.exposure = exposure
+        self._exp_dirty = False
         self.info = None; self._mode = None; self.fps = 0.0; self._n = 0; self._t = time.time()
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
@@ -142,8 +143,10 @@ class CameraSource:
         with self.lock:
             return self.frame, self.stamp, self.count
 
-    def close(self):
+    def close(self, timeout=2.5):
         self.running = False
+        if self.th.is_alive() and threading.current_thread() is not self.th:
+            self.th.join(timeout=timeout)
 
 
 # ---------------------------------------------------------------- synthetic camera

@@ -10,9 +10,10 @@ DEFAULTS = {
     "camera_index": 0,
     "camera_width": 1920,
     "camera_height": 1080,
-    "exposure": None,            # None = automatic; else the driver's exposure value (Windows: about -11 .. -1)
+    "exposure": -6.0,            # None = automatic; else the driver's exposure value (Windows: about -11 .. -1)
     "fov_diag_deg": 70.0,        # used until the camera is calibrated
     "K": None, "dist": None, "calib_size": None, "calib_rms": None,
+    "map_stale": False, "reg_stale": False, "proj_stale": False,
     "ref_marker_mm": 60.0,       # mannequin tiles (Phase 1 sheet 1)
     "ref_map": None,             # id -> 4x4 marker frame in the reference frame
     "cube_mm": 40.0, "cube_marker_mm": 32.0,
