@@ -1,11 +1,40 @@
 """Frame sources: a real camera (background thread, newest frame wins) and a synthetic camera for tests and demos."""
+import os
 import threading
 import time
+
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 import cv2
 import numpy as np
 
 from . import geom
+
+_ALL_CAMERA_MODES = ["auto", "1080p 60", "1080p 30", "720p 60", "720p 30", "1080p MSMF", "720p MSMF"]
+CAMERA_MODES = list(_ALL_CAMERA_MODES) if os.name == "nt" else [m for m in _ALL_CAMERA_MODES if "MSMF" not in m]
+
+
+def _fourcc_str(val):
+    try:
+        n = int(val)
+        if n <= 0:
+            return ""
+        chars = [(n >> (8 * i)) & 0xFF for i in range(4)]
+        if all(32 <= c <= 126 for c in chars):
+            return "".join(chr(c) for c in chars).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _backend_name(api):
+    if api == getattr(cv2, "CAP_DSHOW", -10):
+        return "DSHOW"
+    if api == getattr(cv2, "CAP_MSMF", -11):
+        return "MSMF"
+    if api == getattr(cv2, "CAP_V4L2", -12):
+        return "V4L2"
+    return ""
 
 
 def list_cameras(max_index=6):
@@ -20,81 +49,240 @@ def list_cameras(max_index=6):
 
 
 class CameraSource:
-    def __init__(self, index=0, width=1920, height=1080, exposure=None):
-        self.index, self.want = index, (width, height)
+    def __init__(self, index=0, width=1920, height=1080, exposure=None, focus=None, gain=None, mode="auto"):
+        self.index = int(index)
+        self.want = (int(width), int(height))
+        self.mode = mode if mode in _ALL_CAMERA_MODES else "auto"
         self.lock = threading.Lock()
+        self._cond = threading.Condition(self.lock)
         self.frame, self.stamp, self.count = None, 0.0, 0
         self.error = None
         self.running = True
         self.exposure = exposure
-        self.info = None; self._mode = None; self.fps = 0.0; self._n = 0; self._t = time.time()
+        self.focus = focus
+        self.gain = gain
+        self.current_focus = None
+        self.info = None
+        self.codec = ""
+        self.backend = ""
+        self._mode = None
+        self.fps = 0.0
+        self._n = 0
+        self._t = time.perf_counter()
+        self._exp_dirty = False
+        self._focus_dirty = False
+        self._gain_dirty = False
+        self._open_settings_req = False
+        self._reopen_req = False
+        self._read_focus_req = False
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
-    def _try(self, api, w, h):
+    def _mode_tries(self):
+        w, h = self.want
+        if os.name != "nt":
+            table = {
+                "1080p 60": [(cv2.CAP_ANY, 1920, 1080, 60, "MJPG"), (cv2.CAP_ANY, 1920, 1080, 60, None)],
+                "1080p 30": [(cv2.CAP_ANY, 1920, 1080, 30, "MJPG"), (cv2.CAP_ANY, 1920, 1080, 30, None)],
+                "720p 60": [(cv2.CAP_ANY, 1280, 720, 60, "MJPG"), (cv2.CAP_ANY, 1280, 720, 60, None)],
+                "720p 30": [(cv2.CAP_ANY, 1280, 720, 30, "MJPG"), (cv2.CAP_ANY, 1280, 720, 30, None)],
+            }
+            return table.get(self.mode, [
+                (cv2.CAP_ANY, w, h, 30, "MJPG"),
+                (cv2.CAP_ANY, 1280, 720, 60, "MJPG"),
+                (cv2.CAP_ANY, 1280, 720, 30, "MJPG"),
+                (cv2.CAP_ANY, w, h, 30, None),
+            ])
+        DS, MF = cv2.CAP_DSHOW, cv2.CAP_MSMF
+        table = {
+            "auto": [
+                (DS, w, h, 30, "MJPG"),
+                (MF, w, h, 30, "MJPG"),
+                (DS, 1280, 720, 60, "MJPG"),
+                (MF, 1280, 720, 60, "MJPG"),
+                (DS, 1280, 720, 30, "MJPG"),
+                (DS, w, h, 30, None),
+            ],
+            "1080p 60": [(DS, 1920, 1080, 60, "MJPG"), (MF, 1920, 1080, 60, "MJPG")],
+            "1080p 30": [(DS, 1920, 1080, 30, "MJPG"), (MF, 1920, 1080, 30, "MJPG"), (DS, 1920, 1080, 30, None)],
+            "720p 60": [(DS, 1280, 720, 60, "MJPG"), (MF, 1280, 720, 60, "MJPG")],
+            "720p 30": [(DS, 1280, 720, 30, "MJPG"), (MF, 1280, 720, 30, "MJPG"), (DS, 1280, 720, 30, None)],
+            "1080p MSMF": [(MF, 1920, 1080, 30, "MJPG"), (MF, 1920, 1080, 30, None)],
+            "720p MSMF": [(MF, 1280, 720, 60, "MJPG"), (MF, 1280, 720, 30, "MJPG")],
+        }
+        return table.get(self.mode, table["auto"])
+
+    def _try(self, api, w, h, target_fps=30, fourcc="MJPG"):
+        mj = cv2.VideoWriter_fourcc(*fourcc) if fourcc else None
+        if api == getattr(cv2, "CAP_DSHOW", -10):
+            # In OpenCV's cap_dshow.cpp, setting FOURCC before WIDTH/HEIGHT reconfigures at 640x480 and resets
+            # m_width/m_height/m_fourcc to -1; set FPS first, then dimensions, then FOURCC last.
+            cap = cv2.VideoCapture(self.index, api)
+            if not cap.isOpened():
+                return None
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FPS, float(target_fps))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w))
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h))
+            if mj is not None:
+                cap.set(cv2.CAP_PROP_FOURCC, mj)
+            return cap
+        if api == getattr(cv2, "CAP_MSMF", -11):
+            params = []
+            if mj is not None:
+                params += [cv2.CAP_PROP_FOURCC, mj]
+            params += [cv2.CAP_PROP_FRAME_WIDTH, int(w), cv2.CAP_PROP_FRAME_HEIGHT, int(h), cv2.CAP_PROP_FPS, int(target_fps)]
+            cap = None
+            try:
+                cap = cv2.VideoCapture(self.index, api, params)
+            except TypeError:
+                cap = None
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                cap = cv2.VideoCapture(self.index, api)
+                if not cap.isOpened():
+                    return None
+                if mj is not None:
+                    cap.set(cv2.CAP_PROP_FOURCC, mj)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h))
+                cap.set(cv2.CAP_PROP_FPS, float(target_fps))
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return cap
         cap = cv2.VideoCapture(self.index, api)
         if not cap.isOpened():
             return None
-        mj = cv2.VideoWriter_fourcc(*"MJPG")
-        cap.set(cv2.CAP_PROP_FOURCC, mj)            # some drivers want the format before the size,
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        cap.set(cv2.CAP_PROP_FOURCC, mj)            # others after it
-        cap.set(cv2.CAP_PROP_FPS, 30)
+        if mj is not None:
+            cap.set(cv2.CAP_PROP_FOURCC, mj)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w))
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h))
+        cap.set(cv2.CAP_PROP_FPS, float(target_fps))
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        try:
-            cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
-        except Exception:
-            pass
-        self._apply_exposure(cap)
         return cap
 
-    def _measure(self, cap, seconds=1.5):
-        t0, n, img = time.time(), 0, None
-        while time.time() - t0 < seconds:
+    def _measure(self, cap, measure_s=0.8, warmup_frames=4, warmup_timeout=3.0):
+        # Discard slow initial frames before timing so startup stalls don't drag down measured FPS.
+        t_warm = time.perf_counter()
+        warm = 0
+        img = None
+        while warm < warmup_frames and (time.perf_counter() - t_warm) < warmup_timeout and self.running:
             ok, f = cap.read()
             if ok and f is not None:
-                n += 1; img = f
-        return n / max(time.time() - t0, 1e-3), img
+                warm += 1
+                img = f
+        if warm == 0:
+            return 0.0, None
+        t0 = time.perf_counter()
+        n = 0
+        while self.running:
+            ok, f = cap.read()
+            if ok and f is not None:
+                n += 1
+                img = f
+            elapsed = time.perf_counter() - t0
+            if (elapsed >= measure_s and n >= 6) or elapsed >= 1.8:
+                break
+        elapsed = max(time.perf_counter() - t0, 1e-3)
+        return n / elapsed, img
+
+    def _finalize_open(self, cap, mode, fps, img):
+        api = mode[0]
+        self._apply_all_controls(cap, api)
+        for _ in range(2):
+            cap.read()
+        self.codec = _fourcc_str(cap.get(cv2.CAP_PROP_FOURCC))
+        self.backend = _backend_name(api)
+        self.info = (fps, img.shape[1], img.shape[0], api)
+        self._update_current_focus(cap)
+        self._mode = mode
+        return cap
 
     def _open(self):
-        """Pick the fastest way the camera delivers a picture: MJPG at the wanted size through DirectShow, then
-        Media Foundation, then 1280 x 720. Only one handle is open at a time (two handles on one webcam can stall
-        both); the best mode is then opened again."""
-        import os
-        w, h = self.want
-        tries = ([(cv2.CAP_DSHOW, w, h), (cv2.CAP_MSMF, w, h), (cv2.CAP_DSHOW, 1280, 720)] if os.name == "nt"
-                 else [(cv2.CAP_ANY, w, h), (cv2.CAP_ANY, 1280, 720)])
-        if self._mode is not None:
-            tries = [self._mode]
+        """Pick the fastest mode matching self.mode while keeping only one camera handle open at a time."""
+        tries = [self._mode] if self._mode is not None else self._mode_tries()
         best = None
         for mode in tries:
+            if not self.running or self._reopen_req:
+                return None
             cap = self._try(*mode)
             if cap is None:
                 continue
             fps, img = self._measure(cap)
-            if img is not None and fps >= 18:
-                self._mode = mode; self.info = (fps, img.shape[1], img.shape[0], mode[0]); return cap
-            cap.release(); time.sleep(0.3)
-            if img is not None and (best is None or fps > best[0]):
-                best = (fps, mode)
-        if best is None:
-            return None
-        self._mode = best[1]
-        cap = self._try(*best[1])
-        if cap is not None:
-            fps, img = self._measure(cap, 0.5)
             if img is not None:
-                self.info = (fps, img.shape[1], img.shape[0], best[1][0])
-        return cap
+                req_w, req_fps = mode[1], mode[3]
+                actual_w = img.shape[1]
+                if actual_w >= req_w * 0.9 and fps >= min(req_fps * 0.8, 45.0):
+                    return self._finalize_open(cap, mode, fps, img)
+                fps_score = fps if fps >= 15.0 else fps * 0.3
+                res_mult = 1.2 if actual_w >= 1920 else (1.0 if actual_w >= 1280 else 0.6)
+                score = fps_score * res_mult
+                if best is None or score > best[0]:
+                    best = (score, mode, fps)
+            cap.release()
+            time.sleep(0.25)
+        if best is None or not self.running or self._reopen_req:
+            return None
+        mode = best[1]
+        cap = self._try(*mode)
+        if cap is None:
+            return None
+        fps, img = self._measure(cap, measure_s=0.4, warmup_frames=2, warmup_timeout=2.0)
+        if img is None:
+            cap.release()
+            return None
+        return self._finalize_open(cap, mode, fps, img)
 
-    def _apply_exposure(self, cap):
+    def _apply_exposure(self, cap, api=None):
+        if api is None:
+            api = self._mode[0] if self._mode is not None else -1
         try:
-            if self.exposure is None:
-                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+            if api == getattr(cv2, "CAP_MSMF", -11):
+                auto_vals, man_vals = (1.0,), (0.0,)
+            elif api == getattr(cv2, "CAP_DSHOW", -10):
+                auto_vals, man_vals = (0.75, 1.0), (0.25, 0.0)
             else:
-                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+                auto_vals, man_vals = (3.0, 0.75), (1.0, 0.25)
+            if self.exposure is None:
+                for v in auto_vals:
+                    if cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, v):
+                        break
+            else:
+                for v in man_vals:
+                    if cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, v):
+                        break
                 cap.set(cv2.CAP_PROP_EXPOSURE, float(self.exposure))
+        except Exception:
+            pass
+
+    def _apply_focus(self, cap):
+        try:
+            if self.focus is None:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+            else:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+                cap.set(cv2.CAP_PROP_FOCUS, float(self.focus))
+        except Exception:
+            pass
+
+    def _apply_gain(self, cap):
+        if self.gain is None:
+            return
+        try:
+            cap.set(cv2.CAP_PROP_GAIN, float(self.gain))
+        except Exception:
+            pass
+
+    def _apply_all_controls(self, cap, api):
+        self._apply_exposure(cap, api)
+        self._apply_focus(cap)
+        self._apply_gain(cap)
+
+    def _update_current_focus(self, cap):
+        try:
+            fv = float(cap.get(cv2.CAP_PROP_FOCUS))
+            if np.isfinite(fv) and 0 <= fv <= 255:
+                self.current_focus = fv
         except Exception:
             pass
 
@@ -102,48 +290,134 @@ class CameraSource:
         self.exposure = value
         self._exp_dirty = True
 
+    def set_focus(self, value):
+        self.focus = value
+        self._focus_dirty = True
+
+    def set_gain(self, value):
+        self.gain = value
+        self._gain_dirty = True
+
+    def read_focus(self):
+        return self.current_focus
+
+    def lock_focus(self):
+        self._read_focus_req = True
+        return self.current_focus
+
+    def open_settings(self):
+        if self.backend != "DSHOW":
+            return False
+        self._open_settings_req = True
+        return True
+
+    def reconfigure(self, index=None, mode=None):
+        if index is not None:
+            self.index = int(index)
+        if mode is not None:
+            self.mode = mode if mode in _ALL_CAMERA_MODES else "auto"
+        self._mode = None
+        self._reopen_req = True
+
     def _run(self):
-        tries = 0
         while self.running:
+            self._reopen_req = False
             cap = self._open()
+            if self._reopen_req:
+                if cap is not None:
+                    cap.release()
+                time.sleep(0.25)
+                continue
+            if not self.running:
+                if cap is not None:
+                    cap.release()
+                break
             if cap is None or not cap.isOpened():
-                tries += 1
+                self.codec = ""
+                self.backend = ""
                 self.error = ("Camera %d could not be opened: close other apps that use it (Camera, Zoom, Teams, "
                               "Discord, an older EDPOCUS Tracker window)" % self.index)
                 self._mode = None
-                time.sleep(2.0); continue
+                time.sleep(2.0)
+                continue
+            api = self._mode[0] if self._mode is not None else -1
             fails = 0
-            while self.running:
-                if getattr(self, "_exp_dirty", False):
+            self._n = 0
+            self._t = time.perf_counter()
+            last_focus_poll = time.perf_counter()
+            while self.running and not self._reopen_req:
+                if self._exp_dirty:
                     self._exp_dirty = False
-                    self._apply_exposure(cap)
+                    self._apply_exposure(cap, api)
+                if self._focus_dirty:
+                    self._focus_dirty = False
+                    self._apply_focus(cap)
+                if self._gain_dirty:
+                    self._gain_dirty = False
+                    self._apply_gain(cap)
+                if self._read_focus_req:
+                    self._read_focus_req = False
+                    self._update_current_focus(cap)
+                    if self.current_focus is not None:
+                        self.focus = float(round(self.current_focus))
+                        self._apply_focus(cap)
+                if self._open_settings_req:
+                    self._open_settings_req = False
+                    try:
+                        cap.set(cv2.CAP_PROP_SETTINGS, 1)
+                    except Exception:
+                        pass
+                    self._n = 0
+                    self._t = time.perf_counter()
                 ok, img = cap.read()
                 if not ok or img is None:
                     fails += 1
                     if fails > 50:
                         break                      # reopen the camera
-                    time.sleep(0.01); continue
+                    time.sleep(0.01)
+                    continue
                 fails = 0
                 self.error = None
+                now_p = time.perf_counter()
                 self._n += 1
-                if time.time() - self._t > 1.0:
-                    self.fps = self._n / (time.time() - self._t); self._n = 0; self._t = time.time()
-                with self.lock:
+                if now_p - self._t > 1.0:
+                    self.fps = self._n / (now_p - self._t)
+                    self._n = 0
+                    self._t = now_p
+                if self.focus is None and now_p - last_focus_poll >= 1.0:
+                    last_focus_poll = now_p
+                    self._update_current_focus(cap)
+                with self._cond:
                     self.frame, self.stamp, self.count = img, time.time(), self.count + 1
+                    self._cond.notify_all()
             cap.release()
-            if self.running:
+            if self.running and not self._reopen_req:
                 self.fps = 0.0
                 self.error = ("Camera %d stopped sending frames, reopening. If this repeats, close other apps that "
                               "use the camera, or unplug it and plug it back in" % self.index)
                 self._mode = None
                 time.sleep(1.0)
+            elif self._reopen_req:
+                self.fps = 0.0
+                self.info = None
+                time.sleep(0.25)
 
     def latest(self):
         with self.lock:
             return self.frame, self.stamp, self.count
 
-    def close(self):
+    def wait_next(self, last_count, timeout=0.05):
+        with self._cond:
+            if self.count == last_count and self.running:
+                self._cond.wait(timeout=timeout)
+            return self.frame, self.stamp, self.count
+
+    def close(self, join_timeout=2.5):
         self.running = False
+        with self._cond:
+            self._cond.notify_all()
+        if threading.current_thread() is not self.th:
+            self.th.join(timeout=join_timeout)
 
 
 # ---------------------------------------------------------------- synthetic camera
@@ -320,7 +594,11 @@ class SimSource:
 
     def __init__(self, scene, animate=None):
         self.scene, self.animate = scene, animate
-        self.info = (30.0, scene.size[0], scene.size[1], 0); self.fps = 30.0
+        self.info = (30.0, scene.size[0], scene.size[1], 0)
+        self.fps = 30.0
+        self.codec = "SIM"
+        self.backend = ""
+        self.current_focus = 50.0
         self.count, self.t0 = 0, time.time()
         self.error = None
 
@@ -331,7 +609,28 @@ class SimSource:
         self.count += 1
         return self.scene.render(), time.time(), self.count
 
+    def wait_next(self, last_count, timeout=0.05):
+        return self.latest()
+
     def set_exposure(self, v):
+        pass
+
+    def set_focus(self, v):
+        pass
+
+    def set_gain(self, v):
+        pass
+
+    def read_focus(self):
+        return self.current_focus
+
+    def lock_focus(self):
+        return self.current_focus
+
+    def open_settings(self):
+        return False
+
+    def reconfigure(self, index=None, mode=None):
         pass
 
     def close(self):

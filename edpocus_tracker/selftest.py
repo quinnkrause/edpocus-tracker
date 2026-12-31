@@ -229,9 +229,43 @@ def run(report_path=None, fast=False):
     results["moving_seen"] = seen / len(frames); results["moving_tip_mm"] = float(np.median(err)) if err else 99.0
     log("moving probe: seen in %.0f%% of frames, tip error %.1f mm (90%% under %.1f), %.1f ms a frame (slowest 10%%: %.1f)" % (
         100 * seen / len(frames), results["moving_tip_mm"], np.percentile(err, 90) if err else 99, np.mean(ms), np.percentile(ms, 90)))
+
+    # 9. degraded frames: dim exposure, mild motion blur, noise, JPEG compression
+    ker = np.zeros((5, 5), np.float32)
+    ker[2, :] = 0.2
+    deg_frames, deg_truth = [], []
+    deg_rng = np.random.default_rng(7)
+    for f, tr in zip(frames[::3], truth[::3]):
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32) * 0.45
+        g = cv2.filter2D(g, -1, ker)
+        g = np.clip(g + deg_rng.normal(0, 6.0, g.shape), 0, 255).astype(np.uint8)
+        _, buf = cv2.imencode(".jpg", g, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        deg_frames.append(cv2.cvtColor(cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE), cv2.COLOR_GRAY2BGR))
+        deg_truth.append(tr)
+
+    class DegReplay:
+        n = 2000
+
+        def latest(self):
+            k = self.n - 2000
+            return (deg_frames[k] if k < len(deg_frames) else None), time.time(), self.n
+
+    E._cube_box = None; E._cube_mid = None; E._tiles = {}; E._tiles_dirty = True; E._since_full = 99
+    E.src = DegReplay(); dms, derr, dseen = [], [], 0
+    for k in range(len(deg_frames)):
+        t0 = time.perf_counter(); E.step(); dms.append((time.perf_counter() - t0) * 1e3)
+        if E.tip_ref is not None:
+            dseen += 1; derr.append(np.linalg.norm(geom.apply(E.T_cam_ref, E.tip_ref[None])[0] - deg_truth[k]))
+        DegReplay.n += 1
+    results["degraded_seen"] = dseen / len(deg_frames)
+    results["degraded_tip_mm"] = float(np.median(derr)) if derr else 99.0
+    log("degraded probe: seen in %.0f%% of frames, tip error %.1f mm (90%% under %.1f), %.1f ms a frame (slowest 10%%: %.1f)" % (
+        100 * results["degraded_seen"], results["degraded_tip_mm"], np.percentile(derr, 90) if derr else 99, np.mean(dms), np.percentile(dms, 90)))
+
     ok = (results["camera_focal_err_pct"] < 1.5 and results["map_err_mm"] < 8 and results["tip_err_mm"] < 4
           and results["reg_surface_mm"] < 8 and results["projection_offset_mm"] < 8 and results["feed_tip_mm"] < 10
-          and tip_p < 0.5 and results["moving_seen"] > 0.9 and results["moving_tip_mm"] < 5)
+          and tip_p < 0.5 and results["moving_seen"] > 0.9 and results["moving_tip_mm"] < 5
+          and results["degraded_seen"] > 0.85 and results["degraded_tip_mm"] < 5)
     log("RESULT:", "PASS" if ok else "FAIL", "in %.0f s" % (time.time() - t_start))
     if report_path:
         with open(report_path, "w") as f:

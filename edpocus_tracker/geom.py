@@ -3,15 +3,32 @@ import numpy as np
 import cv2
 
 ARUCO = cv2.aruco
-DICT = ARUCO.getPredefinedDictionary(ARUCO.DICT_4X4_1000)       # ids 0-49 are identical to DICT_4X4_50
+DICT = ARUCO.getPredefinedDictionary(ARUCO.DICT_4X4_50)         # ids 0-49 are bit-identical to DICT_4X4_1000, higher Hamming distance
 BOARD_DICT = ARUCO.getPredefinedDictionary(ARUCO.DICT_5X5_50)
+
+
+def enhance_crop(crop):
+    """Linear contrast stretch for dim/low-contrast crops; affine scaling preserves subpixel edge positions."""
+    if crop.size == 0:
+        return crop
+    lo, hi = int(crop.min()), int(crop.max())
+    span = hi - lo
+    if 12 <= span < 110:
+        return np.clip((crop.astype(np.float32) - lo) * (255.0 / span), 0, 255).astype(np.uint8)
+    return crop
 
 
 def make_detector():
     p = ARUCO.DetectorParameters()
-    p.cornerRefinementMethod = ARUCO.CORNER_REFINE_SUBPIX
-    p.cornerRefinementWinSize = 4
-    p.adaptiveThreshWinSizeMax = 43
+    p.cornerRefinementMethod = ARUCO.CORNER_REFINE_NONE
+    p.adaptiveThreshWinSizeMin = 7
+    p.adaptiveThreshWinSizeMax = 37
+    p.adaptiveThreshWinSizeStep = 10
+    p.minMarkerPerimeterRate = 0.015
+    p.maxMarkerPerimeterRate = 1.2
+    p.polygonalApproxAccuracyRate = 0.04
+    p.minOtsuStdDev = 4.0
+    p.errorCorrectionRate = 0.6
     return ARUCO.ArucoDetector(DICT, p)
 
 
@@ -20,11 +37,42 @@ def make_fine_detector():
     so it runs on small crops around markers the fast detector already found."""
     p = ARUCO.DetectorParameters()
     p.cornerRefinementMethod = ARUCO.CORNER_REFINE_APRILTAG
+    p.errorCorrectionRate = 1.0
+    p.aprilTagMinWhiteBlackDiff = 4
+    p.minOtsuStdDev = 3.5
     return ARUCO.ArucoDetector(DICT, p)
 
 
-def refine_in_crops(gray, obs, groups, fine, margin=0.2):
-    """Re-detect the markers of each group (list of ids) in a crop around them with the fine detector."""
+def make_roi_detector():
+    """Fast corner-refinement-free locator for small tracking boxes and stationary tile checks."""
+    p = ARUCO.DetectorParameters()
+    p.cornerRefinementMethod = ARUCO.CORNER_REFINE_NONE
+    p.adaptiveThreshWinSizeMin = 5
+    p.adaptiveThreshWinSizeMax = 25
+    p.adaptiveThreshWinSizeStep = 10
+    p.minMarkerPerimeterRate = 0.05
+    p.polygonalApproxAccuracyRate = 0.05
+    p.minOtsuStdDev = 3.5
+    p.errorCorrectionRate = 1.0
+    return ARUCO.ArucoDetector(DICT, p)
+
+
+def make_board_detector(board):
+    """ChArUco board detector with tuned adaptive-threshold range for faster, steadier calibration."""
+    p = ARUCO.DetectorParameters()
+    p.adaptiveThreshWinSizeMin = 5
+    p.adaptiveThreshWinSizeMax = 35
+    p.adaptiveThreshWinSizeStep = 10
+    p.minOtsuStdDev = 4.0
+    return ARUCO.CharucoDetector(board, detectorParams=p)
+
+
+_SUBPIX_CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.02)
+
+
+def refine_in_crops(gray, obs, groups, fine, margin=0.2, fallback=None):
+    """Re-detect the markers of each group (list of ids) in a tight crop around them with the fine detector.
+    Markers missed by AprilTag are kept and refined via cornerSubPix rather than dropped, preserving multi-face solves."""
     H, W = gray.shape[:2]
     out = dict(obs)
     for g in groups:
@@ -32,33 +80,59 @@ def refine_in_crops(gray, obs, groups, fine, margin=0.2):
         if not ids:
             continue
         pts = np.concatenate([obs[i] for i in ids])
-        x0, y0 = pts.min(0); x1, y1 = pts.max(0)
+        x0, y0 = pts.min(0)
+        x1, y1 = pts.max(0)
         m = margin * max(x1 - x0, y1 - y0) + 10
-        x0, y0 = int(max(0, x0 - m)), int(max(0, y0 - m)); x1, y1 = int(min(W, x1 + m)), int(min(H, y1 + m))
+        x0, y0 = int(max(0, x0 - m)), int(max(0, y0 - m))
+        x1, y1 = int(min(W, x1 + m)), int(min(H, y1 + m))
         if x1 - x0 < 8 or y1 - y0 < 8:
             continue
-        c, i2, _ = fine.detectMarkers(np.ascontiguousarray(gray[y0:y1, x0:x1]))
-        if i2 is None:
-            continue
-        for cc, i in zip(c, i2.ravel()):
-            i = int(i)
-            if i in ids:
-                new = cc.reshape(4, 2) + np.float32([x0, y0])
-                if np.abs(new - obs[i]).max() < 3.0:      # same marker, same corner order
-                    out[i] = new
+        roi = enhance_crop(np.ascontiguousarray(gray[y0:y1, x0:x1]))
+        rh, rw = roi.shape[:2]
+        matched = {}
+        c, i2, _ = fine.detectMarkers(roi)
+        if i2 is not None:
+            for cc, i in zip(c, i2.ravel()):
+                i = int(i)
+                if i in ids:
+                    new = cc.reshape(4, 2) + np.float32([x0, y0])
+                    if np.abs(new - obs[i]).max() < 3.0:      # same marker, same corner order
+                        matched[i] = new
+        out.update(matched)
+        for i in ids:
+            if i not in matched:
+                loc = (obs[i] - np.float32([x0, y0])).astype(np.float32)
+                if (loc[:, 0] >= 1).all() and (loc[:, 0] < rw - 1).all() and (loc[:, 1] >= 1).all() and (loc[:, 1] < rh - 1).all():
+                    pts_sp = loc.reshape(-1, 1, 2)
+                    cv2.cornerSubPix(roi, pts_sp, (4, 4), (-1, -1), _SUBPIX_CRIT)
+                    cand = pts_sp.reshape(4, 2) + np.float32([x0, y0])
+                    if np.abs(cand - obs[i]).max() < 4.0:
+                        out[i] = cand
     return out
 
 
-def find_in_window(gray, box, det):
-    """Detect markers inside box = (x0, y0, x1, y1) only. Returns id -> corners in the full picture."""
+def find_in_window(gray, box, det, fallback=None, enhance=True, allowed_ids=None):
+    """Detect markers inside box = (x0, y0, x1, y1) only. Returns id -> corners in the full picture.
+    Uses `fallback` only if `det` finds no markers (or none in `allowed_ids`)."""
     H, W = gray.shape[:2]
-    x0, y0 = int(max(0, box[0])), int(max(0, box[1])); x1, y1 = int(min(W, box[2])), int(min(H, box[3]))
+    x0, y0 = int(max(0, box[0])), int(max(0, box[1]))
+    x1, y1 = int(min(W, box[2])), int(min(H, box[3]))
     if x1 - x0 < 24 or y1 - y0 < 24:
         return {}
-    c, ids, _ = det.detectMarkers(np.ascontiguousarray(gray[y0:y1, x0:x1]))
-    if ids is None:
-        return {}
-    return {int(i): cc.reshape(4, 2) + np.float32([x0, y0]) for cc, i in zip(c, ids.ravel())}
+    roi = np.ascontiguousarray(gray[y0:y1, x0:x1])
+    if enhance:
+        roi = enhance_crop(roi)
+    c, ids, _ = det.detectMarkers(roi)
+    res = {} if ids is None else {int(i): cc.reshape(4, 2) + np.float32([x0, y0]) for cc, i in zip(c, ids.ravel())}
+    if allowed_ids is not None:
+        res = {i: v for i, v in res.items() if i in allowed_ids}
+    if not res and fallback is not None:
+        c, ids, _ = fallback.detectMarkers(roi)
+        if ids is not None:
+            res = {int(i): cc.reshape(4, 2) + np.float32([x0, y0]) for cc, i in zip(c, ids.ravel())}
+            if allowed_ids is not None:
+                res = {i: v for i, v in res.items() if i in allowed_ids}
+    return res
 
 
 def make_board():

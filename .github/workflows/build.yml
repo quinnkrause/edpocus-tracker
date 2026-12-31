@@ -35,6 +35,7 @@ jobs:
           --add-data "edpocus_tracker/assets;assets"
           --hidden-import screeninfo.enumerators.windows
           --hidden-import PIL._tkinter_finder
+          --hidden-import PIL.ImageTk
           --collect-submodules websockets
           run.py
 

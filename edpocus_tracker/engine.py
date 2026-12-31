@@ -36,19 +36,46 @@ class ProbeModel:
         z = np.load(asset("probe.npz"))
         self.rings = z["rings"].astype(np.float64)
 
-    def silhouette(self, T_cam_cube, K, dist, shape, scale=1.0):
+    def _project_rings(self, T_cam_cube, K, dist, scale=1.0):
         n, m, _ = self.rings.shape
         P = geom.apply(T_cam_cube, self.rings.reshape(-1, 3))
-        mask = np.zeros(shape[:2], np.uint8)
         if P[:, 2].min() < 50:
-            return mask
+            return None
         uv = cv2.projectPoints(P, np.zeros(3), np.zeros(3), K, dist)[0].reshape(n, m, 2) * scale
         if not np.isfinite(uv).all() or np.abs(uv).max() > 1e5:
+            return None
+        return uv
+
+    def silhouette(self, T_cam_cube, K, dist, shape, scale=1.0):
+        mask = np.zeros(shape[:2], np.uint8)
+        uv = self._project_rings(T_cam_cube, K, dist, scale)
+        if uv is None:
             return mask
         uv = np.round(uv * 16).astype(np.int32)
         for a, b in zip(uv[:-1], uv[1:]):
             cv2.fillConvexPoly(mask, cv2.convexHull(np.concatenate([a, b])), 255, cv2.LINE_8, 4)
         return mask
+
+    def outline(self, T_cam_cube, K, dist, shape, scale=1.0):
+        """Return external contours of the probe silhouette using a mask sized only to its bounding box."""
+        uv = self._project_rings(T_cam_cube, K, dist, scale)
+        if uv is None:
+            return []
+        H, W = shape[:2]
+        flat = uv.reshape(-1, 2)
+        x0 = max(0, int(np.floor(flat[:, 0].min())) - 2)
+        y0 = max(0, int(np.floor(flat[:, 1].min())) - 2)
+        x1 = min(W, int(np.ceil(flat[:, 0].max())) + 3)
+        y1 = min(H, int(np.ceil(flat[:, 1].max())) + 3)
+        if x1 <= x0 or y1 <= y0:
+            return []
+        mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        loc = np.round((uv - np.array([x0, y0])) * 16).astype(np.int32)
+        for a, b in zip(loc[:-1], loc[1:]):
+            cv2.fillConvexPoly(mask, cv2.convexHull(np.concatenate([a, b])), 255, cv2.LINE_8, 4)
+        cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        off = np.array([[[x0, y0]]], dtype=np.int32)
+        return [c + off for c in cs]
 
 
 class Engine:
@@ -58,8 +85,9 @@ class Engine:
         self.probe_model = ProbeModel()
         self.det = geom.make_detector()
         self.fine = geom.make_fine_detector()
+        self.roi_det = geom.make_roi_detector()
         self.board = geom.make_board()
-        self.board_det = cv2.aruco.CharucoDetector(self.board)
+        self.board_det = geom.make_board_detector(self.board)
         self.lock = threading.Lock()
         self.frame = None; self.frame_count = -1; self.frame_time = 0.0
         self.obs = {}; self.T_cam_ref = None; self.T_cam_cube = None; self.ref_seen = 0.0; self.cube_seen = 0.0
@@ -71,8 +99,10 @@ class Engine:
         self.ref_rms, self.ref_n, self.cube_n = None, 0, 0
         self.calib_views = []; self.proj_poses = []
         self.sweep = []
-        self._since_full = 99; self._tiles = {}; self._turn = 0; self._cube_box = None; self.step_ms = 0.0
+        self._since_full = 99; self._tiles = {}; self._tiles_dirty = True; self._turn = 0; self._cube_box = None; self.step_ms = 0.0
+        self.luma = 0.0; self.sharpness = 0.0; self._qual_n = 0
         self._organ_key = None; self._organ_layer = None
+        self._proj_key = None; self._proj_overlay_id = None
         self._load_camera()
         self.running = False
 
@@ -114,24 +144,36 @@ class Engine:
         self.K = self._scale_K_to(w, h)
         t_in = time.perf_counter()
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        obs = self._detect(gray)
+        self._qual_n += 1
+        if self._qual_n % 10 == 1:
+            sw = 320
+            sh = max(1, int(round(h * sw / w)))
+            small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_NEAREST)
+            self.luma = float(small.mean())
+            self.sharpness = float(cv2.Laplacian(small, cv2.CV_64F).var())
+        skip_det = self.task_name in ("cal", "proj")
+        obs = {} if skip_det else self._detect(gray)
         now = time.time()
         # reference (mannequin tiles)
         T_ref = None
-        if self.ref_map:
-            r = geom.solve_set({i: c for i, c in obs.items() if i in self.ref_map}, self.ref_map, self.S["ref_marker_mm"],
-                               self.K, self.dist, self.T_cam_ref)
-            self.ref_rms, self.ref_n = (r[1], r[2]) if r else (None, 0)
-            if r and r[1] < 8.0 and (r[2] >= 2 or r[1] < 2.0):
-                T_ref = r[0]
+        if not skip_det and self.ref_map:
+            if self._tiles_dirty or self.T_cam_ref is None:
+                r = geom.solve_set({i: c for i, c in obs.items() if i in self.ref_map}, self.ref_map, self.S["ref_marker_mm"],
+                                   self.K, self.dist, self.T_cam_ref)
+                self.ref_rms, self.ref_n = (r[1], r[2]) if r else (None, 0)
+                if r and r[1] < 8.0 and (r[2] >= 2 or r[1] < 2.0):
+                    T_ref = r[0]
+                self._tiles_dirty = False
+            else:
+                T_ref = self.T_cam_ref
         if T_ref is not None:
             self.T_cam_ref, self.ref_seen = T_ref, now
-        elif self.T_cam_ref is not None and now - self.ref_seen > 5.0:
+        elif not skip_det and self.T_cam_ref is not None and now - self.ref_seen > 5.0:
             self.T_cam_ref = None               # held 5 s while hidden (camera and mannequin assumed still)
         # probe cube
-        cube_obs = {i: c for i, c in obs.items() if i in self.cube_frames}
+        cube_obs = {} if skip_det else {i: c for i, c in obs.items() if i in self.cube_frames}
         prev = self.T_cam_cube if now - self.cube_seen < 0.25 else None
-        r = geom.solve_set(cube_obs, self.cube_frames, self.S["cube_marker_mm"], self.K, self.dist, prev)
+        r = None if skip_det else geom.solve_set(cube_obs, self.cube_frames, self.S["cube_marker_mm"], self.K, self.dist, prev)
         self.cube_n = len(cube_obs)
         T_cube = r[0] if (r and r[1] < 4.0) else None
         if T_cube is not None and r[2] == 1 and r[3] > 6.0:
@@ -176,41 +218,87 @@ class Engine:
                 self._task_frames = self._task_frames[-400:]
         return True
 
-    FULL_EVERY = 4          # whole-picture search on every 4th frame while the probe is being followed
+    FULL_EVERY = 24         # periodic tile refresh roughly once a second while the probe is being followed
+
+    def _check_tile_crop(self, gray, tid, coarse_c):
+        pts = coarse_c
+        x0, y0 = pts.min(0)
+        x1, y1 = pts.max(0)
+        m = 0.45 * max(x1 - x0, y1 - y0) + 12
+        found = geom.find_in_window(gray, (x0 - m, y0 - m, x1 + m, y1 + m), self.roi_det, enhance=True, allowed_ids={tid})
+        return found.get(tid)
 
     def _detect(self, gray):
-        """Markers in this frame. The probe is measured in every frame, in a window that follows it; the whole picture
-        is searched only every few frames, or at once when the window loses the probe. The mannequin hardly moves, so
-        its tiles are measured precisely a few at a time, and straight away when one has moved."""
+        """Markers in this frame. The probe is located fast in a window around its last position with roi_det
+        (~1 ms) and refined in a tight crop with AprilTag (~2.3 ms). Stationary mannequin tiles are spot-checked
+        one every 3rd frame with roi_det (~1 ms) and only re-refined when moved. Periodic refreshes scan tiles
+        at 0.5x scale; full-resolution full-frame search runs for re-acquisition and marker mapping."""
         box = self._cube_box
-        if box is not None and self._since_full < self.FULL_EVERY - 1 and self.task_name not in ("cal", "map", "proj"):
-            cube = {i: c for i, c in geom.find_in_window(gray, box, self.det).items() if i in CUBE_IDS}
-            if cube:
-                cube = geom.refine_in_crops(gray, cube, [list(CUBE_IDS)], self.fine)
-                self._since_full += 1
+        if box is not None and self.task_name != "map":
+            c0 = geom.find_in_window(gray, box, self.roi_det, enhance=True, allowed_ids=CUBE_IDS)
+            if c0:
+                cube = geom.refine_in_crops(gray, c0, [list(CUBE_IDS)], self.fine, margin=0.2)
+                cube = {i: c for i, c in cube.items() if i in CUBE_IDS}
                 self._follow(cube)
-                return {**{i: t[1] for i, t in self._tiles.items()}, **cube}
+                if self._since_full < self.FULL_EVERY - 1 and (self._tiles or not self.ref_map):
+                    self._since_full += 1
+                    if self._tiles and self._since_full % 3 == 0:
+                        tids = sorted(self._tiles)
+                        tid = tids[self._turn % len(tids)]
+                        self._turn += 1
+                        old_coarse, _ = self._tiles[tid]
+                        checked = self._check_tile_crop(gray, tid, old_coarse)
+                        if checked is None or np.abs(checked - old_coarse).max() > 1.2:
+                            kept = {}
+                            for i in tids:
+                                oc, ore = self._tiles[i]
+                                nc = checked if i == tid else self._check_tile_crop(gray, i, oc)
+                                if nc is not None:
+                                    if np.abs(nc - oc).max() > 1.2:
+                                        rc = geom.refine_in_crops(gray, {i: nc}, [[i]], self.fine, margin=0.2)[i]
+                                        kept[i] = (nc, rc)
+                                    else:
+                                        kept[i] = (oc, ore)
+                            self._tiles = kept
+                            self._tiles_dirty = True
+                            if len(kept) < 2 and self.ref_map:
+                                self._since_full = self.FULL_EVERY
+                    return {**{i: t[1] for i, t in self._tiles.items()}, **cube}
+                # Periodic refresh while probe stayed locked in ROI: scan tiles at 0.5x scale for speed/denoising
+                self._since_full = 0
+                small = cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+                corners, ids, _ = self.det.detectMarkers(small)
+                coarse = {} if ids is None else {int(i): (c.reshape(4, 2) + 0.5) * 2.0 - 0.5 for c, i in zip(corners, ids.ravel())}
+                tiles = {i: c for i, c in coarse.items() if i not in CUBE_IDS and i < 50}
+                self._update_tiles(gray, tiles, refine_all=False, move_thresh=1.5)
+                self._tiles_dirty = True
+                return {**{i: c for i, c in coarse.items() if i >= 50}, **{i: t[1] for i, t in self._tiles.items()}, **cube}
+        # Re-acquisition (probe lost or jumped) or marker mapping: full-res full-frame search
         self._since_full = 0
         corners, ids, _ = self.det.detectMarkers(gray)
         coarse = {} if ids is None else {int(i): c.reshape(4, 2) for c, i in zip(corners, ids.ravel())}
         cube = {i: c for i, c in coarse.items() if i in CUBE_IDS}
         if cube:
-            cube = geom.refine_in_crops(gray, cube, [list(CUBE_IDS)], self.fine)
+            cube = geom.refine_in_crops(gray, cube, [list(CUBE_IDS)], self.fine, margin=0.2)
+            cube = {i: c for i, c in cube.items() if i in CUBE_IDS}
         tiles = {i: c for i, c in coarse.items() if i not in CUBE_IDS and i < 50}
-        every = self.task_name == "map"
-        ids = sorted(tiles); self._turn += 1
+        self._update_tiles(gray, tiles, refine_all=(self.task_name == "map"), move_thresh=0.7)
+        self._tiles_dirty = True
+        self._follow(cube)
+        return {**{i: c for i, c in coarse.items() if i >= 50}, **{i: t[1] for i, t in self._tiles.items()}, **cube}
+
+    def _update_tiles(self, gray, tiles, refine_all=False, move_thresh=0.7):
+        ids = sorted(tiles)
         new = {}
-        for k, i in enumerate(ids):
+        for i in ids:
             old = self._tiles.get(i)
-            moved = old is None or np.abs(tiles[i] - old[0]).max() > 0.7
-            if every or moved or k == self._turn % len(ids):
-                c = geom.refine_in_crops(gray, {i: tiles[i]}, [[i]], self.fine)[i]
+            moved = old is None or np.abs(tiles[i] - old[0]).max() > move_thresh
+            if refine_all or moved:
+                c = geom.refine_in_crops(gray, {i: tiles[i]}, [[i]], self.fine, margin=0.2)[i]
                 new[i] = (tiles[i], c)
             else:
                 new[i] = old
         self._tiles = new
-        self._follow(cube)
-        return {**{i: c for i, c in coarse.items() if i >= 50}, **{i: t[1] for i, t in new.items()}, **cube}
 
     def _follow(self, cube):
         """Window for the next frame: around the probe, moved on by its last step, wider the faster it goes."""
@@ -219,9 +307,9 @@ class Engine:
             return
         P = np.concatenate(list(cube.values())); lo, hi = P.min(0), P.max(0)
         mid = (lo + hi) / 2; last = getattr(self, "_cube_mid", None)
-        v = mid - last if last is not None else np.zeros(2)
+        v = np.clip(mid - last, -120.0, 120.0) if last is not None else np.zeros(2)
         self._cube_mid = mid
-        m = 0.8 * float((hi - lo).max()) + 16 + np.abs(v)
+        m = max(0.8 * float((hi - lo).max()) + 18.0, 40.0) + np.abs(v)
         self._cube_box = (*(lo + v - m), *(hi + v + m))
 
     def press(self, b):
@@ -233,7 +321,10 @@ class Engine:
         def loop():
             while self.running:
                 if not self.step():
-                    time.sleep(0.003)
+                    if hasattr(self.src, "wait_next"):
+                        self.src.wait_next(self.frame_count, 0.05)
+                    else:
+                        time.sleep(0.003)
         threading.Thread(target=loop, daemon=True).start()
 
     # ------------------------------------------------------------ tasks (generators driven by tick())
@@ -247,7 +338,7 @@ class Engine:
             self.proj.overlay = None
 
     def tick(self):
-        """Advance the running task; render the projector. Call ~30 times a second from the UI thread."""
+        """Advance the running task; render the projector when a new frame, show toggle, or overlay arrives."""
         if self.task is not None and time.time() >= self._wait_until:
             try:
                 req = next(self.task)
@@ -260,7 +351,18 @@ class Engine:
                 if self.proj:
                     self.proj.overlay = None
         if self.proj and self.proj.is_open():
-            self.proj.show(self.proj.overlay if self.proj.overlay is not None else self.render_projection())
+            if self.proj.overlay is not None:
+                ov_id = id(self.proj.overlay)
+                if ov_id != self._proj_overlay_id:
+                    self._proj_overlay_id = ov_id
+                    self._proj_key = None
+                    self.proj.show(self.proj.overlay)
+            else:
+                self._proj_overlay_id = None
+                key = (self.frame_count, tuple(sorted(self.S["show"].items())))
+                if key != self._proj_key:
+                    self._proj_key = key
+                    self.proj.show(self.render_projection())
 
     def frames_since(self, t):
         return [f for f in self._task_frames if f[0] >= t]
@@ -615,7 +717,7 @@ class Engine:
     # ------------------------------------------------------------ camera view overlay
     def overlay(self, frame, scale=1.0):
         """The camera picture with what the tracker sees, drawn at display size."""
-        out = frame.copy() if scale == 1.0 else cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        out = frame.copy() if scale == 1.0 else cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
         with self.lock:
             obs, T_ref, T_cube = dict(self.obs), self.T_cam_ref, self.T_cam_cube
         z3 = np.zeros(3); t = max(1, int(round(3 * scale)))
@@ -627,9 +729,9 @@ class Engine:
             cv2.polylines(out, [np.round(c * scale).astype(np.int32)], True, col, t, cv2.LINE_AA)
         if T_cube is not None and time.time() - self.cube_seen < 0.3:
             if self.S["probe"] == "printed":
-                mask = self.probe_model.silhouette(T_cube, self.K, self.dist, out.shape, scale)
-                cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-                cv2.drawContours(out, cs, -1, (120, 255, 80), max(1, t - 1), cv2.LINE_AA)
+                cs = self.probe_model.outline(T_cube, self.K, self.dist, out.shape, scale)
+                if cs:
+                    cv2.drawContours(out, cs, -1, (120, 255, 80), max(1, t - 1), cv2.LINE_AA)
             cv2.drawMarker(out, tuple(int(v) for v in px(geom.apply(T_cube, self.tip[None]))[0]), (0, 255, 0), cv2.MARKER_CROSS, int(40 * scale), t)
         if T_ref is not None and self.ref_map and time.time() - self.ref_seen < 0.5:
             for i, F in self.ref_map.items():          # the mapped tiles, as the reference pose places them

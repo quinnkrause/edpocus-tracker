@@ -15,7 +15,7 @@ def list_displays():
 
 class Projector:
     def __init__(self):
-        self._open = False; self.geom = None; self.overlay = None; self.last = None
+        self._open = False; self.geom = None; self.overlay = None; self.last = None; self._pumped = False
 
     def open(self, display):
         x, y, w, h = display[:4]
@@ -45,8 +45,12 @@ class Projector:
         self.last = img
         cv2.imshow(WIN, img)
         cv2.waitKey(1)
+        self._pumped = True
 
     def pump(self):
+        if self._pumped:
+            self._pumped = False
+            return
         if self._open:
             cv2.waitKey(1)
 

@@ -15,9 +15,11 @@ because the app is not signed: choose **More info → Run anyway**. Settings and
    Fix 3–6 of the 3D printed mannequin tiles on surfaces that face the camera, around the scanning area. (Pages 2 and
    3 are a paper stand-in for the printed tiles and probe: tape the cube to a pen, face 11 = probe marker side.)
 2. **Camera.** Put the camera 1.2–1.4 m up, beside the mannequin and looking down at it about 30° from vertical, so
-   the cube shows two faces. Choose it in *Camera*. Turn auto exposure off and lower the exposure until moving markers
-   stay sharp. **Calibrate camera**: move the calibration board slowly through the whole picture, tilted every way,
-   until 18 views are taken.
+   the cube shows two faces. Choose it and a *mode* (`auto`, `720p 60`, `1080p 30`, or MSMF) in *Camera*. Let **Focus**
+   autofocus on the mannequin, then uncheck it to lock sharpness. Uncheck **Exp**, lower exposure until moving markers
+   stay sharp, and raise **Gain** to keep the picture bright. On Windows, **Driver...** opens the webcam dialog (turn
+   off *Low Light Compensation* on Logitech cameras if frame rate drops). **Calibrate camera**: move the calibration
+   board slowly through the whole picture, tilted every way, until 18 views are taken.
 3. **Map markers** with the mannequin in place and nothing covering the markers. Repeat if a marker is moved on the
    mannequin; moving the whole mannequin is fine.
 4. **Printed probe** is already set: 40 mm cube, scanning face 130 mm below its centre. Only for a pen, use **Find

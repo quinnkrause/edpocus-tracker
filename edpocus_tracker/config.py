@@ -10,7 +10,10 @@ DEFAULTS = {
     "camera_index": 0,
     "camera_width": 1920,
     "camera_height": 1080,
-    "exposure": None,            # None = automatic; else the driver's exposure value (Windows: about -11 .. -1)
+    "camera_mode": "auto",       # auto, 1080p 60, 1080p 30, 720p 60, 720p 30, 1080p MSMF, 720p MSMF
+    "exposure": None,            # None = automatic; else the driver's exposure value (Windows: about -13 .. -1)
+    "focus": None,               # None = autofocus; else manual focus (0 .. 255)
+    "gain": None,                # None = automatic/default gain; else manual gain (0 .. 255)
     "fov_diag_deg": 70.0,        # used until the camera is calibrated
     "K": None, "dist": None, "calib_size": None, "calib_rms": None,
     "ref_marker_mm": 60.0,       # mannequin tiles (Phase 1 sheet 1)
