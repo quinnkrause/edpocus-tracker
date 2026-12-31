@@ -1,0 +1,23 @@
+camera: Camera calibrated: 0.06 px | focal error 0.03%, centre error 1.7 px
+markers: Mapped 6 markers (0, 1, 2, 3, 4, 5) | tile position error max 0.5 mm
+pivot: Tip 130 mm from the cube, 0.8 mm spread | tip error 0.4 mm
+printed probe: tip 130 mm, 0.0 mm from the model
+  touch sternal_notch error 6.4 mm
+  touch xiphoid       error 3.1 mm
+  touch asis_r        error 4.3 mm
+  touch asis_l        error 7.3 mm
+  check: exact touches give 0.00 mm
+landmarks: Registered: 1.6 mm (scale 1.04). Sternal notch 2, Xiphoid 3, Right ASIS 0, Left ASIS 1 | error at the scanning windows 5.7 mm
+surface: Surface fit: 2.2 mm over 489 points (scale 1.04) | error at the scanning windows 2.6 mm
+projector pose 1: Board 1: 22 dots. Move and tilt the board to another part of the light (4 or more)
+projector pose 2: Board 2: 39 dots. Move and tilt the board to another part of the light (4 or more)
+projector pose 3: Board 3: 31 dots. Move and tilt the board to another part of the light (4 or more)
+projector pose 4: Only 0 projected dots found on the board: move the board under the light
+projector pose 5: Only 0 projected dots found on the board: move the board under the light
+projector pose 6: Board 4: 33 dots. Move and tilt the board to another part of the light (4 or more)
+projector: Projector calibrated: 6.1 px over 125 dots | position error 1.1 mm, angle 0.38°, focal 0.01%
+projection: landmark marks drawn 2/4, offset about 1.3 mm on the skin
+trainer feed: pose received, tip error 1.4 mm, beam angle error 0.2°
+moving probe: seen in 100% of frames, tip error 1.4 mm (90% under 2.7), 6.3 ms a frame (slowest 10%: 7.6)
+degraded probe: seen in 100% of frames, tip error 3.3 mm (90% under 5.7), 8.6 ms a frame (slowest 10%: 8.5)
+RESULT: PASS in 103 s
