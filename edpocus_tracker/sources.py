@@ -184,7 +184,9 @@ class SimScene:
                             4: tile_W(150, -310, 135, -5, 12, -4), 5: tile_W(330, -60, 2, 0, 0, 15)}
         self.tiles = {i: self.T_cam_world @ T for i, T in self.tiles_world.items()}
         self.T_cam_ref = np.eye(4)
-        self.pen_len = 135.0                  # tip to cube centre
+        self.pen_len = 130.0                  # scanning face to cube centre (printed probe)
+        from .engine import ProbeModel
+        self.probe_model = ProbeModel()
         self.tip_local = np.array([0, -self.pen_len, 0.0])
         self.cube = geom.cube_frames(self.cube_mm, self.cube_marker)
         self.board_T = None                   # camera <- board, when the calibration board is in view
@@ -256,12 +258,14 @@ class SimScene:
             if self.projector is not None and self.proj_image is not None:
                 self._add_projection(img, mask)
         if self.pen_T is not None:
-            # pen body as a dark line from the tip to the cube
-            tip = geom.apply(self.pen_T, self.tip_local[None])[0]
-            ctr = self.pen_T[:3, 3]
-            pp, _ = cv2.projectPoints(np.array([tip, ctr]), np.zeros(3), np.zeros(3), self.K, self.dist)
-            pp = pp.reshape(2, 2).astype(int)
-            cv2.line(img, tuple(pp[0]), tuple(pp[1]), 40, 9, cv2.LINE_AA)
+            # the white printed probe, darker towards its edge
+            m = self.probe_model.silhouette(self.pen_T, self.K, self.dist, img.shape)
+            x, y, w, h = cv2.boundingRect(m)
+            if w and h:
+                roi, mm = img[y:y + h, x:x + w], m[y:y + h, x:x + w]
+                d = cv2.distanceTransform(cv2.copyMakeBorder(mm, 1, 1, 1, 1, cv2.BORDER_CONSTANT), cv2.DIST_L2, 3)[1:-1, 1:-1]
+                shade = (150 + 85 * np.clip(d / 14, 0, 1)).astype(np.uint8)
+                roi[mm > 0] = shade[mm > 0]
             faces = []
             for i, F in self.cube.items():
                 T = self.pen_T @ F

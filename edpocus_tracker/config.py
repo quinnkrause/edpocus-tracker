@@ -16,6 +16,8 @@ DEFAULTS = {
     "ref_marker_mm": 60.0,       # mannequin tiles (Phase 1 sheet 1)
     "ref_map": None,             # id -> 4x4 marker frame in the reference frame
     "cube_mm": 40.0, "cube_marker_mm": 32.0,
+    "setup": 2,                  # 2 = the 3D printed probe and mannequin tiles
+    "probe": "printed",          # "printed", or "pen" after Find tip
     "tip": [0.0, -130.0, 0.0], "tip_rms": None,
     "touches": {},               # landmark name -> point in the reference frame
     "registration": None,        # 4x4 reference -> body (with scale)
@@ -66,6 +68,13 @@ class Settings(dict):
                         self["show"].update(v)
                     else:
                         self[k] = v
+                if saved.get("setup", 1) < 2:
+                    # first start with the printed parts: the paper cube's tip, tile map and body fit no longer apply;
+                    # the camera and projector calibrations do
+                    for k in ("probe", "tip", "tip_rms", "cube_mm", "cube_marker_mm", "ref_marker_mm", "ref_map",
+                              "touches", "registration", "reg_rms", "reg_scale"):
+                        self[k] = json.loads(json.dumps(DEFAULTS[k]))
+                    self["setup"] = 2
             except Exception:
                 pass
 

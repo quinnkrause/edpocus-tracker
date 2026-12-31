@@ -23,7 +23,7 @@ def make_fine_detector():
     return ARUCO.ArucoDetector(DICT, p)
 
 
-def refine_in_crops(gray, obs, groups, fine):
+def refine_in_crops(gray, obs, groups, fine, margin=0.2):
     """Re-detect the markers of each group (list of ids) in a crop around them with the fine detector."""
     H, W = gray.shape[:2]
     out = dict(obs)
@@ -33,7 +33,7 @@ def refine_in_crops(gray, obs, groups, fine):
             continue
         pts = np.concatenate([obs[i] for i in ids])
         x0, y0 = pts.min(0); x1, y1 = pts.max(0)
-        m = 0.35 * max(x1 - x0, y1 - y0) + 12
+        m = margin * max(x1 - x0, y1 - y0) + 10
         x0, y0 = int(max(0, x0 - m)), int(max(0, y0 - m)); x1, y1 = int(min(W, x1 + m)), int(min(H, y1 + m))
         if x1 - x0 < 8 or y1 - y0 < 8:
             continue
@@ -47,6 +47,18 @@ def refine_in_crops(gray, obs, groups, fine):
                 if np.abs(new - obs[i]).max() < 3.0:      # same marker, same corner order
                     out[i] = new
     return out
+
+
+def find_in_window(gray, box, det):
+    """Detect markers inside box = (x0, y0, x1, y1) only. Returns id -> corners in the full picture."""
+    H, W = gray.shape[:2]
+    x0, y0 = int(max(0, box[0])), int(max(0, box[1])); x1, y1 = int(min(W, box[2])), int(min(H, box[3]))
+    if x1 - x0 < 24 or y1 - y0 < 24:
+        return {}
+    c, ids, _ = det.detectMarkers(np.ascontiguousarray(gray[y0:y1, x0:x1]))
+    if ids is None:
+        return {}
+    return {int(i): cc.reshape(4, 2) + np.float32([x0, y0]) for cc, i in zip(c, ids.ravel())}
 
 
 def make_board():

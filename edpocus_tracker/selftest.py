@@ -96,6 +96,11 @@ def run(report_path=None, fast=False):
     log("pivot:", st, "| tip error %.1f mm" % tip_err)
     results["tip_err_mm"] = tip_err
 
+    E.use_printed_probe()
+    tip_p = np.linalg.norm(E.tip - scene.tip_local)
+    log("printed probe: tip %.0f mm, %.1f mm from the model" % (np.linalg.norm(E.tip), tip_p))
+    results["printed_tip_err_mm"] = tip_p
+
     # 4. landmarks (with 2 mm of touch noise) ---------------------------------------------
     for name, label in LANDMARKS:
         p = body_to_world(E.body.lm[name])[0] + rng.normal(0, 2.0, 3)
@@ -200,8 +205,33 @@ def run(report_path=None, fast=False):
     else:
         log("trainer feed: NO pose received"); results["feed_tip_mm"] = float("nan")
     server.close()
+
+    # 8. speed and accuracy while the probe moves: sweeping, fanning and a sudden jump
+    frames, truth = [], []
+    for k in range(90):
+        t = k / 30
+        x = 90 * np.sin(2.2 * t) + (130 if k >= 60 else 0)
+        scene.place_pen([x, -60 + 110 * np.sin(1.3 * t), 215], tilt_deg=(30 * np.sin(3 * t), 20 * np.cos(2 * t)), roll_deg=40 * np.sin(1.5 * t))
+        frames.append(scene.render()); truth.append(geom.apply(scene.pen_T, scene.tip_local[None])[0])
+
+    class Replay:
+        n = 1000
+
+        def latest(self):
+            k = self.n - 1000
+            return (frames[k] if k < len(frames) else None), time.time(), self.n
+    E.src = Replay(); ms, err, seen = [], [], 0
+    for k in range(len(frames)):
+        t0 = time.perf_counter(); E.step(); ms.append((time.perf_counter() - t0) * 1e3)
+        if E.tip_ref is not None:
+            seen += 1; err.append(np.linalg.norm(geom.apply(E.T_cam_ref, E.tip_ref[None])[0] - truth[k]))
+        Replay.n += 1
+    results["moving_seen"] = seen / len(frames); results["moving_tip_mm"] = float(np.median(err)) if err else 99.0
+    log("moving probe: seen in %.0f%% of frames, tip error %.1f mm (90%% under %.1f), %.1f ms a frame (slowest 10%%: %.1f)" % (
+        100 * seen / len(frames), results["moving_tip_mm"], np.percentile(err, 90) if err else 99, np.mean(ms), np.percentile(ms, 90)))
     ok = (results["camera_focal_err_pct"] < 1.5 and results["map_err_mm"] < 8 and results["tip_err_mm"] < 4
-          and results["reg_surface_mm"] < 8 and results["projection_offset_mm"] < 8 and results["feed_tip_mm"] < 10)
+          and results["reg_surface_mm"] < 8 and results["projection_offset_mm"] < 8 and results["feed_tip_mm"] < 10
+          and tip_p < 0.5 and results["moving_seen"] > 0.9 and results["moving_tip_mm"] < 5)
     log("RESULT:", "PASS" if ok else "FAIL", "in %.0f s" % (time.time() - t_start))
     if report_path:
         with open(report_path, "w") as f:

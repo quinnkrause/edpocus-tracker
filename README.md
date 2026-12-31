@@ -11,16 +11,17 @@ because the app is not signed: choose **More info → Run anyway**. Settings and
 
 ## Setup, in order
 
-1. **Print sheets.** Print the three pages at 100 % (the line at the bottom must measure 100 mm): mannequin markers,
-   the probe cube, the calibration board. Build the cube on a pen (face 11 = probe marker side; the pen tip is the
-   probe face). Fix 3–6 mannequin markers on surfaces that face the camera, around the scanning area.
+1. **Print sheets.** Print page 1, the calibration board, at 100 % (the line at the bottom must measure 100 mm).
+   Fix 3–6 of the 3D printed mannequin tiles on surfaces that face the camera, around the scanning area. (Pages 2 and
+   3 are a paper stand-in for the printed tiles and probe: tape the cube to a pen, face 11 = probe marker side.)
 2. **Camera.** Put the camera 1.2–1.4 m up, beside the mannequin and looking down at it about 30° from vertical, so
    the cube shows two faces. Choose it in *Camera*. Turn auto exposure off and lower the exposure until moving markers
    stay sharp. **Calibrate camera**: move the calibration board slowly through the whole picture, tilted every way,
    until 18 views are taken.
 3. **Map markers** with the mannequin in place and nothing covering the markers. Repeat if a marker is moved on the
    mannequin; moving the whole mannequin is fine.
-4. **Find tip**: hold the pen tip still in one spot (a dimple or a coin edge) and swing the pen around it for 10 s.
+4. **Printed probe** is already set: 40 mm cube, scanning face 130 mm below its centre. Only for a pen, use **Find
+   tip**: hold the pen tip still in one spot (a dimple or a coin edge) and swing the pen around it for 10 s.
 5. **Register**: touch the pen tip on each landmark (sternal notch, xiphoid, right and left ASIS) and press its
    button; hold still for a second. Then **Surface sweep**: glide the tip over the chest and abdomen for 20 s.
 6. **Projector** (optional): choose its display, **Open**. With the mannequin moved aside, lay the calibration board
@@ -35,6 +36,7 @@ because the app is not signed: choose **More info → Run anyway**. Settings and
 pip install -r requirements.txt
 python -m edpocus_tracker --sim                 # simulated camera and projector
 python -m edpocus_tracker --selftest report.txt # end-to-end test on synthetic images
+python tools/extract_probe.py Probe.stl edpocus_tracker/assets/probe.npz
 python tools/extract_body.py <meridian-echo>/pocus/data/regions/ct_trunk edpocus_tracker/assets/body.npz
 ```
 

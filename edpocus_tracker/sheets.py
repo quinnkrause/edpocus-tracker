@@ -123,6 +123,7 @@ def page_board():
 
 
 def save_pdf(path, settings):
-    pages = [page_tiles(settings["ref_marker_mm"]), page_cube(settings["cube_mm"], settings["cube_marker_mm"]), page_board()]
+    # the board comes first: with the 3D printed probe and tiles it is the only page needed
+    pages = [page_board(), page_tiles(settings["ref_marker_mm"]), page_cube(settings["cube_mm"], settings["cube_marker_mm"])]
     pages[0].save(path, "PDF", resolution=DPI, save_all=True, append_images=pages[1:])
     return path

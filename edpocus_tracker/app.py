@@ -251,13 +251,12 @@ class App:
         E.tick()
         self.proj.pump()
         with E.lock:
-            frame = E.frame
-        if frame is not None:
-            img = E.overlay(frame)
-            h, w = img.shape[:2]
-            vw = max(320, self.view.master.winfo_width()); vh = max(180, self.view.master.winfo_height())
-            s = min(vw / w, vh / h)
-            img = cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA)
+            frame, count = E.frame, E.frame_count
+        vw = max(320, self.view.master.winfo_width()); vh = max(180, self.view.master.winfo_height())
+        if frame is not None and (count, vw, vh) != getattr(self, "_drawn", None):
+            self._drawn = (count, vw, vh)
+            h, w = frame.shape[:2]
+            img = E.overlay(frame, min(vw / w, vh / h, 1.0))
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             self._photo = tk.PhotoImage(data=b"P6 %d %d 255 " % (rgb.shape[1], rgb.shape[0]) + rgb.tobytes(), format="PPM")
             self.view.configure(image=self._photo)
@@ -268,13 +267,16 @@ class App:
         ref = E.T_cam_ref is not None and now - E.ref_seen < 0.5
         probe = now - E.cube_seen < 0.3
         info = getattr(E.src, "info", None)
-        cam = ("%dx%d camera %.0f fps" % (info[1], info[2], getattr(E.src, "fps", 0))) if info else "camera starting"
+        cfps = getattr(E.src, "fps", 0)
+        cam = ("%dx%d camera %.0f fps" % (info[1], info[2], cfps)) if info else "camera starting"
+        if info and 0 < cfps < 22 and self.auto_exp.get():
+            cam += " (slowed by auto exposure: turn it off or add light)"
         fit = ("mannequin %.1f px, %d tiles" % (E.ref_rms, E.ref_n)) if E.ref_rms is not None else "mannequin: no mapped tiles seen"
-        self.stats.configure(text="%s  |  tracking %.0f fps  |  %s  |  cube faces %d   %s %s" % (
-            cam, E.fps, fit, E.cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
+        self.stats.configure(text="%s  |  tracking %.0f fps, %.0f ms  |  %s  |  cube faces %d   %s %s" % (
+            cam, E.fps, E.step_ms, fit, E.cube_n, "●" if ref else "○", "●" if probe else "○"), foreground=OK if (ref and probe) else MUTED)
         self.l_cal.configure(text=("Calibrated %.2f px" % S["calib_rms"]) if S.get("calib_rms") is not None else "Not calibrated")
         self.l_map.configure(text=("%d markers" % len(E.ref_map)) if E.ref_map else "Not mapped")
-        self.l_piv.configure(text=("Tip %.0f mm" % np.linalg.norm(E.tip) + (", spread %.1f mm" % S["tip_rms"] if S["tip_rms"] else "")) if S.get("tip_rms") is not None else "Not found")
+        self.l_piv.configure(text="Printed probe, 130 mm" if S["probe"] == "printed" else ("Tip %.0f mm" % np.linalg.norm(E.tip) + (", spread %.1f mm" % S["tip_rms"] if S["tip_rms"] else "")) if S.get("tip_rms") is not None else "Not found")
         touches = S.get("touches") or {}
         for n, b in self.b_lm.items():
             b.configure(style="Done.TButton" if n in touches else "TButton")
@@ -303,7 +305,7 @@ class App:
         if self.proj.last is not None:
             cv2.imwrite(os.path.splitext(self.screenshot)[0] + "_projector.jpg", self.proj.last)
         with open(os.path.splitext(self.screenshot)[0] + "_state.txt", "w") as f:
-            f.write("fps %.1f\nstatus %s\nmsg %s\nclients %d\n" % (self.E.fps, self.E.status, self.E.msg, self.server.n_clients()))
+            f.write("fps %.1f\nstep_ms %.1f\nstatus %s\nmsg %s\nclients %d\n" % (self.E.fps, self.E.step_ms, self.E.status, self.E.msg, self.server.n_clients()))
         self.quit()
 
     def run(self):
